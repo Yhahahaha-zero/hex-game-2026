@@ -69,9 +69,9 @@ class VisionPanel:
 
     def draw(self, screen):
         self.visible = True
-        screen.blit(theme.veil_surface(*screen.get_size(), alpha=228), (0, 0))
-        width = min(780, WINDOW_W - 72)
-        height = min(820, WINDOW_H - 64)
+        screen.blit(theme.veil_surface(*screen.get_size(), alpha=224), (0, 0))
+        width = min(940, WINDOW_W - 80)
+        height = min(660, WINDOW_H - 64)
         self.panel_rect = pygame.Rect(0, 0, width, height)
         self.panel_rect.center = (WINDOW_W // 2, WINDOW_H // 2)
         panel = theme.panel_surface(self.panel_rect, theme.GOLD_DEEP)
@@ -122,7 +122,7 @@ class VisionPanel:
 
         preview_left = left
         preview_top = rect.y + 100
-        preview_w = 330
+        preview_w = 430
         preview_h = rect.bottom - preview_top - 92
         pygame.draw.rect(screen, theme.CHIP,
                          (preview_left, preview_top, preview_w, preview_h),

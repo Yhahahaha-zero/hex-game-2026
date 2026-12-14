@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""开始页、顶部栏和结束页等覆盖层绘制。"""
+"""宽屏双栏开始页、顶部竞赛栏、底部快捷栏、复盘横幅与结算覆盖层绘制。"""
 import math
 import random
 
@@ -10,9 +10,9 @@ from hex_board import BLUE, RED, cell_name
 from ui import theme
 from ui.board_renderer import BOARD_W, WINDOW_H, hex_corners
 from ui.history_panel import PANEL_W
-WINDOW_W = BOARD_W + PANEL_W
 
-CNAMES = {RED: "\u7ea2\u65b9", BLUE: "\u84dd\u65b9"}
+WINDOW_W = BOARD_W + PANEL_W
+CNAMES = {RED: "红方", BLUE: "蓝方"}
 
 
 def make_confetti(renderer):
@@ -23,9 +23,9 @@ def make_confetti(renderer):
         renderer.CL[BLUE], theme.GOLD, theme.SAGE,
     ]
     particles = []
-    for _ in range(48):
+    for _ in range(54):
         particles.append((
-            rng.uniform(20, WINDOW_W - 20),
+            rng.uniform(24, WINDOW_W - 24),
             rng.uniform(-WINDOW_H * 0.7, -20),
             rng.uniform(-45, 45),
             rng.uniform(95, 210),
@@ -38,7 +38,7 @@ def make_confetti(renderer):
 
 
 class OverlayRenderer:
-    """绘制页面顶部栏、开始页、获胜页和本场结束页。"""
+    """绘制顶部竞赛栏、底部栏、左右双栏开始页、复盘条与结算页。"""
 
     def __init__(self, game):
         self.game = game
@@ -54,29 +54,54 @@ class OverlayRenderer:
         return 0.5 + 0.5 * math.sin(pygame.time.get_ticks() * 0.004)
 
     def draw_hud(self):
-        if self.game.state in (self.game.S_START, self.game.S_REPLAY):
+        if self.game.state == self.game.S_START:
+            return
+        if self.game.state == self.game.S_REPLAY:
+            self._draw_bottom_bar(replay_mode=True)
             return
         self._draw_top_bar()
-        self._draw_bottom_bar()
+        self._draw_bottom_bar(replay_mode=False)
 
     def _draw_top_bar(self):
         screen = self.game.screen
         pygame.draw.rect(screen, theme.BAR, (0, 0, BOARD_W, 64))
-        pygame.draw.line(screen, theme.BAR_LINE,
-                         (0, 63), (BOARD_W, 63), 2)
+        pygame.draw.line(screen, theme.BAR_LINE, (0, 63), (BOARD_W, 63), 2)
 
-        self.blit(f"第 {self.game.game_no} / 2 局", (16, 7),
-                  self.game.font_s, theme.TEXT_CLR)
-        p1, p2 = self.game.match_scores
-        score = f"{self.game.player_label(1)}  {p1} : {p2}  {self.game.player_label(2)}"
-        self.blit(score, (BOARD_W // 2, 8), self.game.font_m,
-                  theme.GOLD_DEEP, anchor="midtop")
+        # 左区：局号徽章 + 模式/先手说明
+        badge_rect = pygame.Rect(18, 12, 86, 26)
+        theme.rrect(screen, badge_rect, theme.GOLD_SOFT, 8)
+        pygame.draw.rect(screen, theme.GOLD, badge_rect, 1, border_radius=8)
+        self.blit(f"第 {self.game.game_no}/2 局", badge_rect.center,
+                  self.game.font_xs, theme.GOLD_DEEP, anchor="center")
 
         mode_text = self.game.mode.label if self.game.mode else "未选择"
         red_name = self.game.player_label(self.game.red_player)
-        self.blit(f"{mode_text} · {red_name} 执红先手", (16, 35),
+        self.blit(f"{mode_text} · {red_name} 执红先手", (18, 42),
                   self.game.font_xs, theme.DIM_CLR)
 
+        # 中区：居中比分牌胶囊
+        p1, p2 = self.game.match_scores
+        p1_color = self.game.renderer.main_color(
+            RED if self.game.red_player == 1 else BLUE
+        )
+        p2_color = self.game.renderer.main_color(
+            RED if self.game.red_player == 2 else BLUE
+        )
+        score_text = (
+            f"{self.game.player_label(1)}   {p1} : {p2}   "
+            f"{self.game.player_label(2)}"
+        )
+        score_surf = self.game.font_m.render(score_text, True, theme.TEXT_CLR)
+        pill_w = max(230, score_surf.get_width() + 56)
+        pill_rect = pygame.Rect(0, 12, pill_w, 40)
+        pill_rect.centerx = BOARD_W // 2
+        theme.rrect(screen, pill_rect, theme.PANEL, 12)
+        pygame.draw.rect(screen, theme.CHIP_EDGE, pill_rect, 1, border_radius=12)
+        pygame.draw.circle(screen, p1_color, (pill_rect.left + 16, pill_rect.centery), 5)
+        pygame.draw.circle(screen, p2_color, (pill_rect.right - 16, pill_rect.centery), 5)
+        screen.blit(score_surf, score_surf.get_rect(center=pill_rect.center))
+
+        # 右区：当前回合动态脉冲胶囊
         if self.game.state != self.game.S_PLAY:
             return
         color = self.game.engine.current_color
@@ -94,134 +119,185 @@ class OverlayRenderer:
         font = self.game.font_xs
         surface = font.render(text, True, theme.TEXT_CLR)
         width = surface.get_width() + 42
-        rect = pygame.Rect(BOARD_W - 12 - width, 32, width, 28)
-        theme.rrect(screen, rect, theme.CHIP, 14)
-        pygame.draw.rect(screen, theme.CHIP_EDGE, rect, 1, border_radius=14)
+        rect = pygame.Rect(BOARD_W - 18 - width, 16, width, 32)
+        theme.rrect(screen, rect, theme.PANEL, 16)
+        pygame.draw.rect(screen, accent, rect, 1, border_radius=16)
         radius = 4 + int(round(self._pulse()))
-        pygame.draw.circle(screen, accent, (rect.x + 15, rect.centery), radius)
-        screen.blit(surface, surface.get_rect(midleft=(rect.x + 27, rect.centery)))
-    def _draw_bottom_bar(self):
-        screen = self.game.screen
-        top = WINDOW_H - 38
-        pygame.draw.rect(screen, theme.BAR, (0, top, BOARD_W, 38))
-        pygame.draw.line(screen, theme.BAR_LINE, (0, top), (BOARD_W, top), 1)
-        cy = top + 19
+        pygame.draw.circle(screen, accent, (rect.x + 16, rect.centery), radius)
+        screen.blit(surface, surface.get_rect(midleft=(rect.x + 28, rect.centery)))
 
-        if self.game.last_move:
-            q, r, color, reason = self.game.last_move
+    def _draw_bottom_bar(self, replay_mode=False):
+        screen = self.game.screen
+        top = WINDOW_H - 44
+        pygame.draw.rect(screen, theme.BAR, (0, top, BOARD_W, 44))
+        pygame.draw.line(screen, theme.BAR_LINE, (0, top), (BOARD_W, top), 1)
+        cy = top + 22
+
+        last = (
+            self.game.replay.last_move
+            if replay_mode and self.game.replay is not None
+            else self.game.last_move
+        )
+        if last:
+            q, r, color, reason = last
             accent = self.game.renderer.main_color(color)
-            pygame.draw.circle(screen, accent, (19, cy), 5)
-            pygame.draw.circle(screen, self.game.renderer.CD[color], (19, cy), 5, 1)
             note = f"上一手 {CNAMES[color]} · {cell_name(q, r)}"
             if reason:
-                note += f" · {str(reason)[:14]}"
-            self.blit(note, (32, cy), self.game.font_s,
-                      theme.TEXT_CLR, anchor="midleft")
+                note += f" · {str(reason)[:20]}"
+            surf = self.game.font_s.render(note, True, theme.TEXT_CLR)
+            pill = pygame.Rect(16, top + 7, surf.get_width() + 36, 30)
+            theme.rrect(screen, pill, theme.PANEL, 10)
+            pygame.draw.rect(screen, theme.CHIP_EDGE, pill, 1, border_radius=10)
+            pygame.draw.circle(screen, accent, (pill.x + 15, cy), 5)
+            pygame.draw.circle(screen, self.game.renderer.CD[color], (pill.x + 15, cy), 5, 1)
+            screen.blit(surf, surf.get_rect(midleft=(pill.x + 27, cy)))
         else:
-            self.blit("红方先行，点击空位落子", (16, cy),
-                      self.game.font_xs, theme.DIM_CLR, anchor="midleft")
+            prompt = "复盘起点 · 按 → 或空格步进" if replay_mode else "红方先行，点击任意空位落子"
+            self.blit(prompt, (20, cy), self.game.font_xs,
+                      theme.DIM_CLR, anchor="midleft")
 
-        self.blit("C 配色 · Ctrl+S/E/P · F5 复盘", (BOARD_W - 14, cy),
+        shortcuts = (
+            "← → 步进 · Tab 切局 · Esc 退出复盘"
+            if replay_mode else
+            "C 配色 · Ctrl+Z 悔棋 · Ctrl+S 保存 · F5 复盘 · F6 分析"
+        )
+        self.blit(shortcuts, (BOARD_W - 18, cy),
                   self.game.font_xs, theme.DIM_CLR, anchor="midright")
 
     def draw_start_screen(self):
         screen = self.game.screen
-        screen.blit(theme.veil_surface(*screen.get_size(), alpha=206), (0, 0))
+        screen.blit(theme.veil_surface(*screen.get_size(), color=theme.INK_TOP, alpha=236), (0, 0))
         elapsed = pygame.time.get_ticks() - self.game.intro_at
 
-        def ramp(start, duration=380):
+        def ramp(start, duration=360):
             value = min(1.0, max(0.0, (elapsed - start) / duration))
             return 1 - (1 - value) ** 3
 
+        # 柔和几何六边形背景装饰
         decoration = pygame.Surface((WINDOW_W, WINDOW_H), pygame.SRCALPHA)
         for cx, cy, size, color, alpha in (
-            (58, 110, 42, self.game.renderer.CC[1], 70),
-            (WINDOW_W - 58, 155, 55, self.game.renderer.CC[2], 58),
-            (72, WINDOW_H - 150, 52, theme.GOLD, 58),
-            (WINDOW_W - 88, WINDOW_H - 225, 40, theme.SAGE, 64),
-            (135, 245, 10, theme.GOLD_DEEP, 70),
+            (84, 110, 52, self.game.renderer.CC[RED], 56),
+            (WINDOW_W - 86, 130, 62, self.game.renderer.CC[BLUE], 48),
+            (110, WINDOW_H - 108, 56, theme.GOLD, 52),
+            (WINDOW_W - 108, WINDOW_H - 120, 48, theme.SAGE, 54),
         ):
-            pygame.draw.polygon(decoration, (*color, alpha),
-                                hex_corners(cx, cy, size))
-        decoration.set_alpha(int(255 * ramp(0, 500)))
+            pygame.draw.polygon(decoration, (*color, alpha), hex_corners(cx, cy, size))
+        decoration.set_alpha(int(255 * ramp(0, 420)))
         screen.blit(decoration, (0, 0))
 
-        center_x = WINDOW_W // 2
-        amount = ramp(120, 520)
+        # 居中主舞台双栏卡片（1040 × 560）
+        hero = pygame.Rect(0, 0, 1040, 560)
+        hero.center = (WINDOW_W // 2, WINDOW_H // 2 - 4)
+        panel = theme.panel_surface(hero, theme.GOLD_DEEP, fill=theme.PANEL, radius=20)
+        screen.blit(panel, (hero.x - 14, hero.y - 14))
+
+        # 中间垂直分割线
+        divider_x = hero.x + 474
+        pygame.draw.line(
+            screen, theme.PANEL_EDGE,
+            (divider_x, hero.y + 38), (divider_x, hero.bottom - 38), 1,
+        )
+
+        # ---- 左栏：品牌徽标、标题与棋规概览 ----
+        left_cx = hero.x + 237
+        amount = ramp(80, 400)
         if amount:
+            emblem_y = hero.y + 84
+            pygame.draw.polygon(screen, theme.GOLD_DEEP,
+                                hex_corners(left_cx, emblem_y, 30), 3)
+            pygame.draw.polygon(screen, theme.GOLD,
+                                hex_corners(left_cx, emblem_y, 18))
+            pygame.draw.polygon(screen, theme.PANEL,
+                                hex_corners(left_cx, emblem_y, 8))
             title = self.game.font_xl.render("海克斯棋", True, theme.TEXT_CLR)
             title.set_alpha(int(255 * amount))
-            screen.blit(title, title.get_rect(center=(center_x, 145 + (1 - amount) * 14)))
-            pygame.draw.polygon(screen, theme.GOLD_DEEP,
-                                hex_corners(center_x, 75, 26), 3)
-            pygame.draw.polygon(screen, theme.GOLD,
-                                hex_corners(center_x, 75, 15))
-            pygame.draw.polygon(screen, theme.PANEL,
-                                hex_corners(center_x, 75, 7))
+            screen.blit(
+                title,
+                title.get_rect(center=(left_cx, hero.y + 158 + (1 - amount) * 10)),
+            )
+            sub = self.game.font_xs.render(
+                "H E X   ·   11 × 11   连 路 即 胜", True, theme.GOLD_DEEP
+            )
+            sub.set_alpha(int(255 * amount))
+            screen.blit(sub, sub.get_rect(center=(left_cx, hero.y + 206)))
 
-        amount = ramp(650, 320)
-        if amount:
-            subtitle = self.game.font_xs.render("H E X   ·   连 路 即 胜", True, theme.DIM_CLR)
-            subtitle.set_alpha(int(255 * amount))
-            screen.blit(subtitle, subtitle.get_rect(center=(center_x, 205)))
-
+        rules_box = pygame.Rect(hero.x + 42, hero.y + 240, 390, 224)
+        theme.rrect(screen, rules_box, theme.SIDE_ALT, 14)
+        pygame.draw.rect(screen, theme.CHIP_EDGE, rules_box, 1, border_radius=14)
+        self.blit("核心棋规与赛制", (rules_box.x + 20, rules_box.y + 16),
+                  self.game.font_s, theme.GOLD_DEEP)
         rules = (
-            (self.game.renderer.CC[1], "红方连通上下两条红色边界获胜"),
-            (self.game.renderer.CC[2], "蓝方连通左右两条蓝色边界获胜"),
-            (theme.GOLD_DEEP, "每场两局 · 双方交换红蓝 · 红方每局先行"),
-            (theme.SAGE, "坐标先纵后横：5C 表示第 5 行第 C 列"),
+            (self.game.renderer.CC[RED], "红方先行，连通上下水平红边获胜"),
+            (self.game.renderer.CC[BLUE], "蓝方后手，连通左右斜向蓝边获胜"),
+            (theme.GOLD_DEEP, "两局交换先手赛制 · 单局无和棋"),
+            (theme.SAGE, "坐标先纵后横：6F = 第 6 行第 F 列"),
         )
-        y = 258
+        ry = rules_box.y + 56
         for index, (color, text) in enumerate(rules):
-            amount = ramp(760 + index * 90, 300)
-            if not amount:
+            a = ramp(240 + index * 70, 260)
+            if not a:
+                ry += 38
                 continue
-            surface = self.game.font_s.render(text, True, theme.DIM_CLR)
-            surface.set_alpha(int(255 * amount))
-            rect = surface.get_rect(midleft=(center_x - 185, y + (1 - amount) * 7))
-            pygame.draw.circle(screen, color, (rect.left - 19, rect.centery), 5)
-            screen.blit(surface, rect)
-            y += 31
+            pygame.draw.circle(screen, color, (rules_box.x + 26, ry + 10), 5)
+            surf = self.game.font_s.render(text, True, theme.TEXT_CLR)
+            surf.set_alpha(int(255 * a))
+            screen.blit(surf, (rules_box.x + 42, ry))
+            ry += 38
+
+        cb_status = "色盲友好配色：开" if self.game.colorblind else "暖砂标准配色"
+        self.blit(f"{cb_status}  ·  按 C 切换  ·  Esc 退出",
+                  (left_cx, hero.bottom - 34),
+                  self.game.font_xs, theme.DIM_CLR, anchor="center")
+
+        # ---- 右栏：4 张模式卡片 ----
+        right_x = divider_x + 42
+        card_w = hero.right - right_x - 42
+        self.blit("选择对战模式", (right_x, hero.y + 38),
+                  self.game.font_m, theme.TEXT_CLR)
+        self.blit("点击卡片或按数字键 1–4 立即开局", (right_x, hero.y + 72),
+                  self.game.font_xs, theme.DIM_CLR)
 
         self.game.mode_buttons = []
         mouse = self.game._to_canvas(pygame.mouse.get_pos())
-        card_x = center_x - 220
-        y = 410
+        y = hero.y + 114
+        card_h = 84
         for index, mode in enumerate(sorted(GameMode)):
-            rect = pygame.Rect(card_x, y, 440, 66)
+            rect = pygame.Rect(right_x, y, card_w, card_h)
             self.game.mode_buttons.append((rect, mode))
-            amount = ramp(1010 + index * 90, 360)
-            if not amount:
-                y += 76
+            a = ramp(220 + index * 70, 300)
+            if not a:
+                y += card_h + 16
                 continue
             hover = rect.collidepoint(mouse)
-            card = pygame.Surface((464, 88), pygame.SRCALPHA)
-            body = pygame.Rect(12, 8, 440, 66)
-            theme.rrect(card, body, theme.PANEL if not hover else theme.PANEL_HI, 12)
-            pygame.draw.rect(card, theme.GOLD_DEEP if hover else theme.CHIP_EDGE,
-                             body, 2 if hover else 1, border_radius=12)
-            badge = pygame.Rect(28, 24, 34, 34)
-            theme.rrect(card, badge, theme.GOLD if hover else theme.CHIP, 9)
-            number = self.game.font_m.render(str(mode.value), True, theme.TEXT_CLR)
-            card.blit(number, number.get_rect(center=badge.center))
-            title = self.game.font_m.render(mode.label, True, theme.TEXT_CLR)
-            card.blit(title, title.get_rect(midleft=(80, 30)))
-            desc = self.game.font_xs.render(mode.description, True, theme.DIM_CLR)
-            card.blit(desc, desc.get_rect(midleft=(80, 56)))
-            card.set_alpha(int(255 * amount))
-            offset = (1 - amount) * 18 - (3 if hover else 0)
-            screen.blit(card, (card_x - 12, y - 8 + offset))
-            y += 76
-
-        amount = ramp(1460, 360)
-        if amount:
-            hint = self.game.font_xs.render(
-                "点击卡片或按 1–4 选择模式      C 切换色盲友好配色      Esc 退出",
-                True,
-                theme.DIM_CLR,
+            card = pygame.Surface((card_w + 16, card_h + 16), pygame.SRCALPHA)
+            body = pygame.Rect(8, 8, card_w, card_h)
+            theme.rrect(card, body, theme.PANEL_HI if hover else theme.SIDE_CARD, 14)
+            pygame.draw.rect(
+                card,
+                theme.GOLD_DEEP if hover else theme.CHIP_EDGE,
+                body,
+                2 if hover else 1,
+                border_radius=14,
             )
-            hint.set_alpha(int(255 * amount))
-            screen.blit(hint, hint.get_rect(center=(center_x, 768)))
+            badge = pygame.Rect(24, 24, 40, 40)
+            theme.rrect(card, badge, theme.GOLD if hover else theme.GOLD_SOFT, 10)
+            num_color = theme.WHITE if hover else theme.GOLD_DEEP
+            number = self.game.font_m.render(str(mode.value), True, num_color)
+            card.blit(number, number.get_rect(center=badge.center))
+
+            title = self.game.font_m.render(mode.label, True, theme.TEXT_CLR)
+            card.blit(title, title.get_rect(midleft=(80, 34)))
+            desc = self.game.font_xs.render(mode.description, True, theme.DIM_CLR)
+            card.blit(desc, desc.get_rect(midleft=(80, 62)))
+
+            arrow = self.game.font_m.render("→", True,
+                                            theme.GOLD_DEEP if hover else theme.FAINT_CLR)
+            card.blit(arrow, arrow.get_rect(midright=(card_w - 14, 48)))
+
+            card.set_alpha(int(255 * a))
+            offset = (1 - a) * 14 - (2 if hover else 0)
+            screen.blit(card, (right_x - 8, y - 8 + offset))
+            y += card_h + 16
 
     def draw_win_banner(self):
         game = self.game
@@ -232,13 +308,13 @@ class OverlayRenderer:
 
         winner = game.winner
         accent = game.renderer.main_color(winner)
-        rect = pygame.Rect(0, 0, 500, 300)
+        rect = pygame.Rect(0, 0, 520, 310)
         rect.center = (WINDOW_W // 2, WINDOW_H // 2 - 8)
         panel = theme.panel_surface(rect, accent)
         screen.blit(panel, (rect.x - 14, rect.y - 14))
 
         cx = rect.centerx
-        medal_y = rect.y + 53
+        medal_y = rect.y + 54
         pygame.draw.polygon(screen, accent, [
             (cx - 16, medal_y - 29), (cx - 5, medal_y - 10), (cx - 12, medal_y - 5)
         ])
@@ -249,40 +325,44 @@ class OverlayRenderer:
         pygame.draw.circle(screen, theme.GOLD, (cx, medal_y), 14)
         pygame.draw.polygon(screen, accent, hex_corners(cx, medal_y, 7))
 
-        self.blit(f"第 {game.game_no} 局 · GAME OVER", (cx, rect.y + 84),
+        self.blit(f"第 {game.game_no} 局 · GAME OVER", (cx, rect.y + 88),
                   game.font_xs, theme.GOLD_DEEP, anchor="center")
         self._glow_text(f"{CNAMES[winner]}获胜", game.font_l, accent,
-                        (cx, rect.y + 126))
+                        (cx, rect.y + 132))
         how = "连通了上下红色边界" if winner == RED else "连通了左右蓝色边界"
         who = game.player_label(game.player_of(winner))
-        self.blit(f"{who} · {how}", (cx, rect.y + 166),
+        self.blit(f"{who} · {how}", (cx, rect.y + 174),
                   game.font_s, theme.TEXT_CLR, anchor="center")
         pygame.draw.line(screen, theme.CHIP_EDGE,
-                         (cx - 150, rect.y + 193), (cx + 150, rect.y + 193))
-        self.blit("点击或按空格进入下一局 · 双方交换红蓝",
-                  (cx, rect.y + 219), game.font_xs,
+                         (cx - 160, rect.y + 202), (cx + 160, rect.y + 202))
+        next_tip = (
+            "点击或按空格进入下一局 · 双方交换红蓝"
+            if game.game_no < 2 else
+            "点击或按空格查看本场最终比分"
+        )
+        self.blit(next_tip, (cx, rect.y + 230), game.font_xs,
                   theme.DIM_CLR, anchor="center")
         p1, p2 = game.match_scores
-        self.blit(f"当前比分  {p1} : {p2}", (cx, rect.y + 254),
-                  game.font_xs, theme.FAINT_CLR, anchor="center")
+        self.blit(f"当前比分  {p1} : {p2}", (cx, rect.y + 266),
+                  game.font_xs, theme.GOLD_DEEP, anchor="center")
 
     def draw_match_end(self):
         game = self.game
         screen = game.screen
-        screen.blit(theme.veil_surface(*screen.get_size(), alpha=200), (0, 0))
-        rect = pygame.Rect(0, 0, 520, 320)
+        screen.blit(theme.veil_surface(*screen.get_size(), alpha=202), (0, 0))
+        rect = pygame.Rect(0, 0, 540, 326)
         rect.center = (WINDOW_W // 2, WINDOW_H // 2 - 8)
         panel = theme.panel_surface(rect, theme.GOLD_DEEP)
         screen.blit(panel, (rect.x - 14, rect.y - 14))
 
         cx = rect.centerx
         self._glow_text("本场结束", game.font_l, theme.TEXT_CLR,
-                        (cx, rect.y + 58))
+                        (cx, rect.y + 60))
         p1, p2 = game.match_scores
         name1 = game.player_label(1)
         name2 = game.player_label(2)
         self.blit(f"{name1}   {p1}  :  {p2}   {name2}",
-                  (cx, rect.y + 125), game.font_m,
+                  (cx, rect.y + 128), game.font_m,
                   theme.GOLD_DEEP, anchor="center")
 
         if p1 == p2:
@@ -292,31 +372,33 @@ class OverlayRenderer:
             winner = 1 if p1 > p2 else 2
             verdict = f"{game.player_label(winner)} 本场获胜"
             verdict_color = theme.GOLD_DEEP
-        self.blit(verdict, (cx, rect.y + 178), game.font_m,
+        self.blit(verdict, (cx, rect.y + 180), game.font_m,
                   verdict_color, anchor="center")
         pygame.draw.line(screen, theme.CHIP_EDGE,
-                         (cx - 160, rect.y + 213), (cx + 160, rect.y + 213))
-        self.blit("点击或按空格再来一场", (cx, rect.y + 242),
+                         (cx - 170, rect.y + 216), (cx + 170, rect.y + 216))
+        self.blit("点击或按空格再来一场", (cx, rect.y + 248),
                   game.font_s, theme.TEXT_CLR, anchor="center")
-        self.blit("Esc 退出", (cx, rect.y + 278),
+        self.blit("Esc 退出", (cx, rect.y + 284),
                   game.font_xs, theme.DIM_CLR, anchor="center")
 
     def draw_replay_banner(self):
         game = self.game
         if game.replay is None:
             return
+        screen = game.screen
+        pygame.draw.rect(screen, theme.BAR, (0, 0, BOARD_W, 64))
+        pygame.draw.line(screen, theme.BAR_LINE, (0, 63), (BOARD_W, 63), 2)
+
         cx = BOARD_W // 2
-        text = f"复盘第 {game.replay.game_no} 局 · {game.replay.step}/{game.replay.total_moves} 手"
+        text = f"复盘第 {game.replay.game_no} 局 · 第 {game.replay.step}/{game.replay.total_moves} 手"
         if len(game.replay.available_games) > 1:
             text += " · Tab 切局"
         surface = game.font_m.render(text, True, theme.GOLD_DEEP)
-        rect = surface.get_rect(center=(cx, 104))
-        panel = pygame.Surface((rect.width + 36, rect.height + 18), pygame.SRCALPHA)
-        panel.fill((252, 248, 238, 232))
-        pygame.draw.rect(panel, theme.CHIP_EDGE, panel.get_rect(),
-                         1, border_radius=8)
-        game.screen.blit(panel, panel.get_rect(center=rect.center))
-        game.screen.blit(surface, rect)
+        pill = pygame.Rect(0, 12, surface.get_width() + 44, 40)
+        pill.centerx = cx
+        theme.rrect(screen, pill, theme.PANEL, 12)
+        pygame.draw.rect(screen, theme.GOLD, pill, 1, border_radius=12)
+        screen.blit(surface, surface.get_rect(center=pill.center))
 
     def _draw_confetti(self, elapsed_ms):
         game = self.game
@@ -345,7 +427,7 @@ class OverlayRenderer:
         halo = pygame.transform.smoothscale(
             halo, (base.get_width() + 16, base.get_height() + 16)
         )
-        halo.set_alpha(42)
+        halo.set_alpha(40)
         screen.blit(halo, halo.get_rect(center=center))
         rect = base.get_rect(center=center)
         screen.blit(base, rect)

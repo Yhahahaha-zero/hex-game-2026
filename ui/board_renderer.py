@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Hex 棋盘几何、静态底板、棋子与操作动效绘制。"""
+"""Hex 尖顶六边形向右倾斜平行四边形棋盘几何、底板、棋子与动效绘制。"""
 import math
 
 import pygame
@@ -8,13 +8,12 @@ from hex_board import BLUE, COLS, EMPTY, RED, ROWS, cell_name
 from ui import theme
 
 
-SIZE = 28
-MARGIN = 68
+SIZE = 27
 SQ3 = math.sqrt(3.0)
-ORIGIN_X = MARGIN + SIZE
-ORIGIN_Y = MARGIN + SQ3 * SIZE
-BOARD_W = int(ORIGIN_X + 16 * SIZE + MARGIN)
-WINDOW_H = int(ORIGIN_Y + SQ3 * SIZE * 15.5 + MARGIN)
+BOARD_W = 880
+WINDOW_H = 760
+ORIGIN_X = 90.0
+ORIGIN_Y = 188.0
 
 # 兼容旧调用方的颜色名
 BG = theme.BG
@@ -32,28 +31,30 @@ PIECE_COLORS = dict(theme.PIECE_COLORS)
 
 
 def hex_corners(cx, cy, size=SIZE):
-    """返回平顶六边形的六个顶点，保留 size 参数供装饰图形复用。"""
+    """返回尖顶六边形的六个顶点（索引 0..5：右上、右下、下顶、左下、左上、上顶）。"""
     return [
         (
-            cx + size * math.cos(math.radians(60 * index)),
-            cy + size * math.sin(math.radians(60 * index)),
+            cx + size * math.cos(math.radians(60 * index - 30)),
+            cy + size * math.sin(math.radians(60 * index - 30)),
         )
         for index in range(6)
     ]
 
 
 def cell_center(q, r):
-    """轴向坐标 ``(q, r)`` 转换为像素中心。"""
+    """轴向坐标 ``(q, r)`` 转换为向右倾斜平行四边形棋盘的像素中心。"""
     return (
-        ORIGIN_X + 1.5 * SIZE * q,
-        ORIGIN_Y + SQ3 * SIZE * (r + q / 2),
+        ORIGIN_X + SQ3 * SIZE * (q + r * 0.5),
+        ORIGIN_Y + 1.5 * SIZE * r,
     )
 
 
 def pixel_to_hex(x, y):
-    """像素坐标转换为轴向坐标。"""
-    qf = 2 / 3 * (x - ORIGIN_X) / SIZE
-    rf = (-1 / 3 * (x - ORIGIN_X) + SQ3 / 3 * (y - ORIGIN_Y)) / SIZE
+    """像素坐标精确反算为尖顶六边形轴向坐标 ``(q, r)``。"""
+    dx = (x - ORIGIN_X) / SIZE
+    dy = (y - ORIGIN_Y) / SIZE
+    qf = (SQ3 / 3.0) * dx - (1.0 / 3.0) * dy
+    rf = (2.0 / 3.0) * dy
     sf = -qf - rf
     q, r, s = round(qf), round(rf), round(sf)
     dq, dr, ds = abs(q - qf), abs(r - rf), abs(s - sf)
@@ -65,7 +66,7 @@ def pixel_to_hex(x, y):
 
 
 class BoardRenderer:
-    """绘制棋盘、棋子、坐标、悬停、落子涟漪和胜利通路。"""
+    """绘制棋盘、棋子、坐标、悬停提示、落子涟漪和胜利通路。"""
 
     def __init__(self, font_s, colorblind=False):
         self.font_s = font_s
@@ -108,45 +109,46 @@ class BoardRenderer:
             )
             self.piece_surf[color] = sprite
             ghost = sprite.copy()
-            ghost.set_alpha(115)
+            ghost.set_alpha(120)
             self.ghost_surf[color] = ghost
 
-        width, height = 2 * SIZE + 8, int(SQ3 * SIZE) + 8
+        width = int(math.ceil(SQ3 * (SIZE + 1))) + 8
+        height = 2 * (SIZE + 1) + 8
         glow = pygame.Surface((width, height), pygame.SRCALPHA)
         points = hex_corners(width / 2, height / 2, SIZE + 1)
-        pygame.draw.polygon(glow, (255, 254, 248, 38), points)
-        pygame.draw.polygon(glow, (255, 254, 248, 175), points, 2)
+        pygame.draw.polygon(glow, (255, 252, 244, 48), points)
+        pygame.draw.polygon(glow, (*theme.GOLD_DEEP, 185), points, 2)
         self.hover_surf = glow
         self.win_glow = pygame.transform.smoothscale(
-            theme.radial_sprite(72, (228, 188, 108), 120), (68, 68)
+            theme.radial_sprite(72, (236, 188, 92), 130), (66, 66)
         )
         self._hl_layer = pygame.Surface((BOARD_W, WINDOW_H), pygame.SRCALPHA)
         self._fx_layer = pygame.Surface((BOARD_W, WINDOW_H), pygame.SRCALPHA)
 
     @staticmethod
     def _make_piece(base, light, dark, mark=None):
-        """以 4 倍超采样预渲染带投影和球面渐变的棋子。"""
+        """以 4 倍超采样预渲染带柔和投影与球面高光的棋子。"""
         scale = 4
         radius = 15 * scale
-        pad = 10 * scale
+        pad = 9 * scale
         width = 2 * (radius + pad)
         surface = pygame.Surface((width, width), pygame.SRCALPHA)
         center = width / 2
         for shadow_radius, alpha in (
-            (radius + 7 * scale, 22),
-            (radius + 3 * scale, 38),
-            (radius - scale, 58),
+            (radius + 6 * scale, 20),
+            (radius + 3 * scale, 36),
+            (radius - scale, 54),
         ):
-            rect = pygame.Rect(0, 0, shadow_radius * 2, int(shadow_radius * 1.5))
-            rect.center = (center + scale, center + 11 * scale)
-            pygame.draw.ellipse(surface, (94, 82, 66, alpha), rect)
+            rect = pygame.Rect(0, 0, shadow_radius * 2, int(shadow_radius * 1.45))
+            rect.center = (center + scale, center + 10 * scale)
+            pygame.draw.ellipse(surface, (104, 82, 58, alpha), rect)
         for current_radius in range(radius, 0, -1):
             ratio = current_radius / radius
             if ratio > 0.55:
                 color = theme.lerp_color(dark, base, (1 - ratio) / 0.45)
             else:
                 color = theme.lerp_color(base, light, (0.55 - ratio) / 0.55)
-            offset = 0.5 * (radius - current_radius)
+            offset = 0.48 * (radius - current_radius)
             pygame.draw.circle(
                 surface,
                 color,
@@ -157,7 +159,7 @@ class BoardRenderer:
         if mark == "ring":
             pygame.draw.circle(
                 surface,
-                (255, 255, 255, 235),
+                (255, 255, 255, 240),
                 (center, center),
                 int(radius * 0.42),
                 2 * scale,
@@ -165,14 +167,14 @@ class BoardRenderer:
         elif mark == "dot":
             pygame.draw.circle(
                 surface,
-                (255, 255, 255, 235),
+                (255, 255, 255, 240),
                 (center, center),
                 int(radius * 0.24),
             )
         return pygame.transform.smoothscale(surface, (width // scale, width // scale))
 
     def _build_static(self):
-        """预渲染背景、底板、单元格、边界条与坐标标签。"""
+        """预渲染暖砂背景、居中底板、平行四边形棋盘、红蓝边界条与行列坐标。"""
         surface = pygame.Surface((BOARD_W, WINDOW_H))
         for y in range(WINDOW_H):
             color = theme.lerp_color(theme.INK_TOP, theme.INK_BOT,
@@ -180,48 +182,39 @@ class BoardRenderer:
             surface.fill(color, (0, y, BOARD_W, 1))
 
         top_light = pygame.transform.smoothscale(
-            theme.radial_sprite(96, (255, 250, 238), 44),
-            (BOARD_W * 2, 360),
+            theme.radial_sprite(96, (255, 250, 238), 46),
+            (BOARD_W * 2, 340),
         )
-        surface.blit(top_light, (-BOARD_W // 2, -140))
+        surface.blit(top_light, (-BOARD_W // 2, -120))
 
-        pad_x, pad_top, pad_bottom = 30, 24, 30
-        x0 = ORIGIN_X - SIZE - pad_x
-        x1 = ORIGIN_X + 1.5 * SIZE * (COLS - 1) + SIZE + pad_x
-        y0 = ORIGIN_Y - SQ3 * SIZE / 2 - pad_top
-        y1 = (
-            ORIGIN_Y
-            + SQ3 * SIZE * (ROWS - 1 + (COLS - 1) / 2)
-            + SQ3 * SIZE / 2
-            + pad_bottom
-        )
-        board_rect = pygame.Rect(int(x0), int(y0), int(x1 - x0), int(y1 - y0))
-
+        # 宽屏居中底板卡片（与顶栏 y=64 和底栏 y=716 均保留充足留白）
+        board_rect = pygame.Rect(20, 102, BOARD_W - 40, 576)
         shadow = pygame.Surface((BOARD_W, WINDOW_H), pygame.SRCALPHA)
-        for offset_y, shrink, alpha in ((3, 3, 26), (7, 1, 20), (12, -2, 13)):
+        for offset_y, shrink, alpha in ((3, 3, 22), (7, 1, 16), (12, -2, 10)):
             shadow_rect = board_rect.inflate(-shrink * 2, -shrink * 2)
             shadow_rect.y += offset_y
-            theme.rrect(shadow, shadow_rect, (104, 92, 74, alpha), 16)
+            theme.rrect(shadow, shadow_rect, (118, 94, 68, alpha), 18)
         surface.blit(shadow, (0, 0))
-        theme.rrect(surface, board_rect, theme.PANEL, 16)
+        theme.rrect(surface, board_rect, theme.PANEL, 18)
         pygame.draw.line(
             surface,
             theme.PANEL_HI,
-            (board_rect.x + 14, board_rect.y + 1),
-            (board_rect.right - 14, board_rect.y + 1),
+            (board_rect.x + 16, board_rect.y + 1),
+            (board_rect.right - 16, board_rect.y + 1),
         )
         pygame.draw.line(
             surface,
-            (192, 182, 160),
-            (board_rect.x + 14, board_rect.bottom - 2),
-            (board_rect.right - 14, board_rect.bottom - 2),
+            (204, 188, 164),
+            (board_rect.x + 16, board_rect.bottom - 2),
+            (board_rect.right - 16, board_rect.bottom - 2),
         )
-        pygame.draw.rect(surface, theme.PANEL_EDGE, board_rect, 1, border_radius=16)
+        pygame.draw.rect(surface, theme.PANEL_EDGE, board_rect, 1, border_radius=18)
 
+        # 绘制 11×11 尖顶六边形格子
         cell_a = self._make_cell(theme.CELL_A)
         cell_b = self._make_cell(theme.CELL_B)
-        for q in range(COLS):
-            for r in range(ROWS):
+        for r in range(ROWS):
+            for q in range(COLS):
                 cx, cy = cell_center(q, r)
                 cell = cell_a if (q + r) % 2 == 0 else cell_b
                 surface.blit(
@@ -229,44 +222,49 @@ class BoardRenderer:
                     (cx - cell.get_width() / 2, cy - cell.get_height() / 2),
                 )
 
+        # 上下水平红方边界（r=0 顶边与 r=10 底边）
         for q in range(COLS):
-            points = hex_corners(*cell_center(q, 0))
-            self._bar(surface, [points[4], points[5], points[0]],
+            top_pts = hex_corners(*cell_center(q, 0))
+            self._bar(surface, [top_pts[4], top_pts[5], top_pts[0]],
                       self.CD[RED], self.CC[RED], self.CL[RED])
-            points = hex_corners(*cell_center(q, ROWS - 1))
-            self._bar(surface, [points[1], points[2], points[3]],
+            bot_pts = hex_corners(*cell_center(q, ROWS - 1))
+            self._bar(surface, [bot_pts[1], bot_pts[2], bot_pts[3]],
                       self.CD[RED], self.CC[RED], self.CL[RED])
 
+        # 左右向右倾斜蓝方边界（q=0 左边与 q=10 右边，角格整齐衔接不重叠）
         for r in range(ROWS):
-            points = hex_corners(*cell_center(0, r))
-            self._bar(surface, [points[2], points[3], points[4]],
-                      self.CD[BLUE], self.CC[BLUE], self.CL[BLUE])
-            points = hex_corners(*cell_center(COLS - 1, r))
-            self._bar(surface, [points[5], points[0], points[1]],
+            left_pts = hex_corners(*cell_center(0, r))
+            left_seg = (
+                [left_pts[4], left_pts[3]]
+                if r == ROWS - 1 else
+                [left_pts[4], left_pts[3], left_pts[2]]
+            )
+            self._bar(surface, left_seg,
                       self.CD[BLUE], self.CC[BLUE], self.CL[BLUE])
 
+            right_pts = hex_corners(*cell_center(COLS - 1, r))
+            right_seg = (
+                [right_pts[0], right_pts[1]]
+                if r == 0 else
+                [right_pts[5], right_pts[0], right_pts[1]]
+            )
+            self._bar(surface, right_seg,
+                      self.CD[BLUE], self.CC[BLUE], self.CL[BLUE])
+
+        # 坐标标签：上下红边水平列标 A–K，左右蓝边斜向行标 1–11
         for q in range(COLS):
             letter = chr(65 + q)
             cx, cy = cell_center(q, 0)
-            self._label(
-                surface,
-                letter,
-                (cx + SIZE / 2, cy - SQ3 * SIZE / 2 - 15),
-                self.LBL[RED],
-            )
+            self._label(surface, letter, (cx, cy - SIZE - 18), self.LBL[RED])
             cx, cy = cell_center(q, ROWS - 1)
-            self._label(
-                surface,
-                letter,
-                (cx + SIZE / 2, cy + SQ3 * SIZE / 2 + 15),
-                self.LBL[RED],
-            )
+            self._label(surface, letter, (cx, cy + SIZE + 18), self.LBL[RED])
 
+        half_w = SQ3 * SIZE / 2
         for r in range(ROWS):
             cx, cy = cell_center(0, r)
-            self._label(surface, str(r + 1), (cx - SIZE - 17, cy), self.LBL[BLUE])
+            self._label(surface, str(r + 1), (cx - half_w - 22, cy), self.LBL[BLUE])
             cx, cy = cell_center(COLS - 1, r)
-            self._label(surface, str(r + 1), (cx + SIZE + 17, cy), self.LBL[BLUE])
+            self._label(surface, str(r + 1), (cx + half_w + 22, cy), self.LBL[BLUE])
 
         surface.blit(theme.edge_shade_surf(BOARD_W, WINDOW_H), (0, 0))
         surface.blit(theme.grain_surface(BOARD_W, WINDOW_H), (0, 0))
@@ -274,32 +272,35 @@ class BoardRenderer:
 
     @staticmethod
     def _make_cell(fill):
-        width, height = 2 * SIZE + 2, int(SQ3 * SIZE) + 2
+        width = int(math.ceil(SQ3 * SIZE)) + 4
+        height = 2 * SIZE + 4
         surface = pygame.Surface((width, height), pygame.SRCALPHA)
         points = hex_corners(width / 2, height / 2)
         pygame.draw.polygon(surface, fill, points)
         pygame.draw.lines(
-            surface, theme.CELL_HI, False, [points[3], points[4], points[5], points[0]], 2
+            surface, theme.CELL_HI, False,
+            [points[3], points[4], points[5], points[0]], 2,
         )
         pygame.draw.lines(
-            surface, theme.CELL_LO, False, [points[0], points[1], points[2], points[3]], 2
+            surface, theme.CELL_LO, False,
+            [points[0], points[1], points[2], points[3]], 2,
         )
         pygame.draw.polygon(surface, theme.CELL_EDGE, points, 1)
         return surface
 
     @staticmethod
     def _bar(surface, points, dark, base, light):
-        pygame.draw.lines(surface, dark, False, points, 10)
+        pygame.draw.lines(surface, dark, False, points, 9)
         for point in points:
-            pygame.draw.circle(surface, dark, point, 5)
+            pygame.draw.circle(surface, dark, point, 4)
         pygame.draw.lines(surface, base, False, points, 5)
         for point in points:
             pygame.draw.circle(surface, base, point, 2)
         pygame.draw.lines(surface, light, False, points, 1)
 
     def _label(self, surface, text, position, color):
-        shadow = self.font_s.render(text, True, (255, 252, 244))
-        surface.blit(shadow, shadow.get_rect(center=(position[0] + 1, position[1] + 2)))
+        shadow = self.font_s.render(text, True, (255, 252, 246))
+        surface.blit(shadow, shadow.get_rect(center=(position[0] + 1, position[1] + 1)))
         rendered = self.font_s.render(text, True, color)
         surface.blit(rendered, rendered.get_rect(center=position))
 
@@ -309,12 +310,17 @@ class BoardRenderer:
         """绘制完整棋盘；所有游戏状态均由调用方提供。"""
         now = pygame.time.get_ticks() if now_ms is None else int(now_ms)
         screen.blit(self.static_surface, (0, 0))
-        if can_hover and hover and board.in_range(*hover) and board.is_empty(*hover):
+        show_hover = bool(
+            can_hover and hover and board.in_range(*hover) and board.is_empty(*hover)
+        )
+        if show_hover:
             self.draw_hover_highlight(screen, hover, preview_color)
         self.draw_pieces(screen, board, last_move, now, last_move_at)
         self.draw_ripples(screen, ripples, now)
         self.draw_last_marker(screen, last_move)
         self.draw_win_highlight(screen, win_path, now, win_started_at)
+        if show_hover:
+            self.draw_hover_coord(screen, hover, preview_color)
 
     def draw_pieces(self, screen, board, last_move=None, now_ms=0, last_move_at=None):
         animation = None
@@ -326,8 +332,8 @@ class BoardRenderer:
                     last_move[1],
                     theme.ease_out_back(elapsed / 220),
                 )
-        for q in range(COLS):
-            for r in range(ROWS):
+        for r in range(ROWS):
+            for q in range(COLS):
                 value = board.grid[r][q]
                 if value == EMPTY:
                     continue
@@ -361,7 +367,6 @@ class BoardRenderer:
                 ghost,
                 (cx - ghost.get_width() / 2, cy - ghost.get_height() / 2),
             )
-        self.draw_hover_coord(screen, hover, preview_color)
 
     def draw_hover_coord(self, screen, hover, preview_color=None):
         """在悬停格附近绘制先纵后横坐标提示（如 6F）。"""
@@ -369,17 +374,17 @@ class BoardRenderer:
         label = cell_name(*hover)
         accent = self.main_color(preview_color) if preview_color in self.CC else theme.GOLD_DEEP
         text_surf = self.font_s.render(label, True, theme.TEXT_CLR)
-        pad_x, pad_y = 8, 3
+        pad_x, pad_y = 9, 3
         badge_w = text_surf.get_width() + pad_x * 2
         badge_h = text_surf.get_height() + pad_y * 2
-        bx = max(14 + badge_w / 2, min(BOARD_W - 14 - badge_w / 2, cx))
-        by = cy - SIZE - 14
-        if by - badge_h / 2 < 70:
-            by = cy + SIZE + 14
+        bx = max(24 + badge_w / 2, min(BOARD_W - 24 - badge_w / 2, cx))
+        by = cy - SIZE - 16
+        if by - badge_h / 2 < 72:
+            by = cy + SIZE + 16
         rect = pygame.Rect(0, 0, badge_w, badge_h)
         rect.center = (int(round(bx)), int(round(by)))
-        theme.rrect(screen, rect, theme.PANEL, 7)
-        pygame.draw.rect(screen, accent, rect, 1, border_radius=7)
+        theme.rrect(screen, rect, theme.PANEL, 8)
+        pygame.draw.rect(screen, accent, rect, 1, border_radius=8)
         screen.blit(text_surf, text_surf.get_rect(center=rect.center))
 
     def draw_ripples(self, screen, ripples, now_ms):
@@ -411,7 +416,7 @@ class BoardRenderer:
                 pygame.draw.polygon(
                     layer,
                     (*self.CC[color], alpha),
-                    hex_corners(cx, cy, 16 + eased * 34),
+                    hex_corners(cx, cy, 15 + eased * 32),
                     max(1, int(round(width * (1 - progress)))),
                 )
         screen.blit(layer, (0, 0))
@@ -449,7 +454,7 @@ class BoardRenderer:
                         layer,
                         (*theme.GOLD, int(255 * amount)),
                         center,
-                        int(19 * amount) + 5,
+                        int(18 * amount) + 5,
                         2,
                     )
         else:
@@ -479,7 +484,7 @@ class BoardRenderer:
             return
         q, r = last_move[:2]
         cx, cy = cell_center(q, r)
-        pygame.draw.circle(screen, (122, 98, 60), (cx, cy), 5)
+        pygame.draw.circle(screen, (112, 82, 42), (cx, cy), 5)
         pygame.draw.circle(screen, theme.GOLD, (cx, cy), 3)
 
     @staticmethod

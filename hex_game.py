@@ -92,15 +92,16 @@ class HexGame:
         self.screen = pygame.Surface((WINDOW_W, WINDOW_H)).convert()
         pygame.display.set_caption("海克斯棋 Hex —— 红连上下，蓝连左右")
         self.clock = pygame.time.Clock()
+        self.font_xxs = get_font(13)
         self.font_xs = get_font(15)
-        self.font_s = get_font(18)
-        self.font_m = get_font(22)
+        self.font_s = get_font(17)
+        self.font_m = get_font(21)
         self.font_l = get_font(40, bold=True)
-        self.font_xl = get_font(54, bold=True)
+        self.font_xl = get_font(52, bold=True)
         self.colorblind = False
         self.renderer = BoardRenderer(self.font_s)
         self.history_panel = HistoryPanel()
-        self.history_panel.set_fonts(self.font_m, self.font_xs)
+        self.history_panel.set_fonts(self.font_m, self.font_xs, self.font_xxs)
         self.history_panel.set_palette(self.renderer.CC)
         self.overlay = OverlayRenderer(self)
         self.analysis_panel = AnalysisPanel()
@@ -1223,6 +1224,10 @@ class HexGame:
                         self.start_mode(event.key - pygame.K_1 + 1)
                 elif event.type == pygame.VIDEORESIZE:
                     self._resize_window(event.w, event.h)
+                elif event.type == pygame.MOUSEWHEEL and self.state != S_START:
+                    self.history_panel.handle_scroll(
+                        self._to_canvas(pygame.mouse.get_pos()), event.y
+                    )
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     self.on_click(self._to_canvas(event.pos))
             self.hover = self.pick(self._to_canvas(pygame.mouse.get_pos()))
@@ -1301,6 +1306,11 @@ class HexGame:
                 analysis_active=self.analysis_status == "loading",
                 analysis_available=self.analysis_configured,
                 vision_available=self.vision_available,
+                active_color=(
+                    None if replaying or self.state != S_PLAY
+                    else self.engine.current_color
+                ),
+                mouse_pos=self._to_canvas(pygame.mouse.get_pos()),
             )
         self.draw_hud()
         if self.state == S_START:

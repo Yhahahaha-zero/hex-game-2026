@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from ui.board_renderer import BOARD_W, WINDOW_H
+from ui.history_panel import PANEL_W
 from vision.types import BoardRegion, VisionImageError
 
 
-FULL_ASPECT = WINDOW_H > 0 and (BOARD_W + 250) / WINDOW_H
+FULL_ASPECT = WINDOW_H > 0 and (BOARD_W + PANEL_W) / WINDOW_H
 BOARD_ASPECT = BOARD_W / WINDOW_H
 
 

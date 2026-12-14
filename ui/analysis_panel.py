@@ -89,9 +89,9 @@ class AnalysisPanel:
         self._position_id = str(position_id or "")
         self.visible = True
 
-        screen.blit(theme.veil_surface(*screen.get_size(), alpha=178), (0, 0))
-        width = min(760, WINDOW_W - 80)
-        height = min(800, WINDOW_H - 72)
+        screen.blit(theme.veil_surface(*screen.get_size(), alpha=184), (0, 0))
+        width = min(900, WINDOW_W - 80)
+        height = min(660, WINDOW_H - 64)
         self.panel_rect = pygame.Rect(0, 0, width, height)
         self.panel_rect.center = (WINDOW_W // 2, WINDOW_H // 2)
         panel = theme.panel_surface(self.panel_rect, theme.GOLD_DEEP)
