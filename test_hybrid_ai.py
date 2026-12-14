@@ -107,5 +107,20 @@ class HybridAITest(unittest.TestCase):
         self.assertIn("base_score_type", candidates[0])
         self.assertTrue(all(board.is_empty(*item["move"]) for item in candidates))
 
+    def test_hybrid_rave_runs_high_throughput_and_respects_time_budget(self):
+        import time
+        board = HexBoard()
+        board.place(5, 5, RED)
+        board.place(5, 4, BLUE)
+        ai = HybridAI(time_limit=0.12, seed=7)
+        started = time.perf_counter()
+        move, reason = ai.choose_move(board, RED)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        self.assertTrue(board.is_empty(*move))
+        self.assertIn("RAVE", reason)
+        iterations = ai.last_explanation.metadata.get("iterations", 0)
+        self.assertGreater(iterations, 50)
+        self.assertLess(elapsed_ms, 450.0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

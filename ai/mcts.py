@@ -129,21 +129,30 @@ class MCTS:
 
     def select_child(self, node):
         parent_visits = max(node.visit_count, 1)
+        sqrt_parent = math.sqrt(parent_visits)
         best_score = float("-inf")
+        best_move = None
+        best_prior = 0.0
         best_child = None
+        children = node.children
         for move, prior in node.priors.items():
-            child = node.children.get(move)
+            child = children.get(move)
             if child is None:
-                child = self._make_child(node, move, prior)
-                node.children[move] = child
-            exploration = (
-                self.c_puct * prior * math.sqrt(parent_visits)
-                / (1 + child.visit_count)
-            )
-            score = -child.value + exploration
+                visits = 0
+                value = 0.0
+            else:
+                visits = child.visit_count
+                value = child.value
+            exploration = self.c_puct * prior * sqrt_parent / (1 + visits)
+            score = -value + exploration
             if score > best_score:
                 best_score = score
+                best_move = move
+                best_prior = prior
                 best_child = child
+        if best_child is None and best_move is not None:
+            best_child = self._make_child(node, best_move, best_prior)
+            children[best_move] = best_child
         return best_child
 
     @staticmethod

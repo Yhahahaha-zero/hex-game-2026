@@ -4,13 +4,26 @@ from collections import Counter
 
 from ai.evaluation import clone_board, score_moves, shortest_path_cells
 from hex_ai import winning_moves
-from hex_board import BLUE, RED
+from hex_board import BLUE, EMPTY, RED
 
 
 BRIDGE_WEIGHT = 0.5
 DOUBLE_BRIDGE_WEIGHT = 1.0
 MUSTPLAY_WEIGHT = 2.0
 BOUNDARY_BRIDGE_WEIGHT = 0.3
+
+# 按顺时针环绕 (q, r) 的 6 个邻接方向（相邻项互为共边邻居）
+RING_DIRS = ((0, -1), (1, -1), (1, 0), (0, 1), (-1, 1), (-1, 0))
+
+# 标准双空格桥的 6 组 (目标锚点偏移, 公共桥格1偏移, 公共桥格2偏移)
+BRIDGE_PATTERNS = (
+    ((1, -2), (0, -1), (1, -1)),
+    ((2, -1), (1, -1), (1, 0)),
+    ((1, 1), (1, 0), (0, 1)),
+    ((-1, 2), (0, 1), (-1, 1)),
+    ((-2, 1), (-1, 1), (-1, 0)),
+    ((-1, -1), (-1, 0), (0, -1)),
+)
 
 
 def _require_color(player):
@@ -264,3 +277,137 @@ def shortest_path_key_cells(board, player):
 def key_path_cells(board, player):
     """兼容旧接口。"""
     return shortest_path_key_cells(board, player)
+
+
+def _ring_colors(grid, q, r, rows, cols):
+    """返回非角空位 (q, r) 顺时针 6 邻格的颜色（越界边映射为对应边界颜色）。"""
+    ring = []
+    for dq, dr in RING_DIRS:
+        nq, nr = q + dq, r + dr
+        if 0 <= nq < cols and 0 <= nr < rows:
+            ring.append(grid[nr][nq])
+        elif nr < 0 or nr >= rows:
+            ring.append(RED)
+        else:
+            ring.append(BLUE)
+    return ring
+
+
+def is_dead_cell(board, q, r):
+    """基于 Hex 局部 6 邻环定理判断空位 (q, r) 是否为死格（对双方连通均无贡献）。
+
+    四个角格保守不剪枝，避免误判双边归属。
+    """
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    if not (0 <= q < cols and 0 <= r < rows) or grid[r][q] != EMPTY:
+        return False
+    if (q in (0, cols - 1)) and (r in (0, rows - 1)):
+        return False
+
+    ring = _ring_colors(grid, q, r, rows, cols)
+    for i in range(6):
+        a = ring[i]
+        if a == EMPTY:
+            continue
+        b = ring[(i + 1) % 6]
+        c = ring[(i + 2) % 6]
+        d = ring[(i + 3) % 6]
+        e = ring[(i + 4) % 6]
+        # 模式 A：同色 4 连邻
+        if a == b == c == d:
+            return True
+        # 模式 B：同色 3 连邻 + 正对格为异色
+        if a == b == c and e != EMPTY and e != a:
+            return True
+        # 模式 C：对侧 2 连同色 + 2 连异色
+        if a == b and d != EMPTY and d == e and d != a:
+            return True
+    return False
+
+
+def dead_cells(board):
+    """返回棋盘上所有可证明的局部死格集合。"""
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    return {
+        (q, r)
+        for r in range(rows)
+        for q in range(cols)
+        if grid[r][q] == EMPTY and is_dead_cell(board, q, r)
+    }
+
+
+def edge_bridge_mustplay_cells(board, player):
+    """检测 2 路贴边桥（距己方边界 1 格的棋子）被对手侵入一翼后的必防保边点。"""
+    _require_color(player)
+    opponent = _opponent(player)
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    mustplay = set()
+
+    if player == RED:
+        # 顶边 2 路 (q, 1) -> 顶边双翼 (q, 0), (q + 1, 0)
+        if rows >= 2:
+            for q in range(cols - 1):
+                if grid[1][q] == RED:
+                    v1, v2 = grid[0][q], grid[0][q + 1]
+                    if v1 == opponent and v2 == EMPTY:
+                        mustplay.add((q + 1, 0))
+                    elif v2 == opponent and v1 == EMPTY:
+                        mustplay.add((q, 0))
+        # 底边 2 路 (q, rows - 2) -> 底边双翼 (q, rows - 1), (q - 1, rows - 1)
+        if rows >= 2:
+            for q in range(1, cols):
+                if grid[rows - 2][q] == RED:
+                    v1, v2 = grid[rows - 1][q], grid[rows - 1][q - 1]
+                    if v1 == opponent and v2 == EMPTY:
+                        mustplay.add((q - 1, rows - 1))
+                    elif v2 == opponent and v1 == EMPTY:
+                        mustplay.add((q, rows - 1))
+    else:
+        # 左边 2 路 (1, r) -> 左边双翼 (0, r), (0, r + 1)
+        if cols >= 2:
+            for r in range(rows - 1):
+                if grid[r][1] == BLUE:
+                    v1, v2 = grid[r][0], grid[r + 1][0]
+                    if v1 == opponent and v2 == EMPTY:
+                        mustplay.add((0, r + 1))
+                    elif v2 == opponent and v1 == EMPTY:
+                        mustplay.add((0, r))
+        # 右边 2 路 (cols - 2, r) -> 右边双翼 (cols - 1, r), (cols - 1, r - 1)
+        if cols >= 2:
+            for r in range(1, rows):
+                if grid[r][cols - 2] == BLUE:
+                    v1, v2 = grid[r][cols - 1], grid[r - 1][cols - 1]
+                    if v1 == opponent and v2 == EMPTY:
+                        mustplay.add((cols - 1, r - 1))
+                    elif v2 == opponent and v1 == EMPTY:
+                        mustplay.add((cols - 1, r))
+    return mustplay
+
+
+def bridge_extension_cells(board, player):
+    """返回从己方已有棋子出发可一步架设完整双空格桥的跳格延伸点集合。"""
+    _require_color(player)
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    extensions = set()
+    for r in range(rows):
+        row = grid[r]
+        for q in range(cols):
+            if row[q] != player:
+                continue
+            for (dq, dr), (c1q, c1r), (c2q, c2r) in BRIDGE_PATTERNS:
+                tq, tr = q + dq, r + dr
+                if not (0 <= tq < cols and 0 <= tr < rows):
+                    continue
+                if grid[tr][tq] != EMPTY:
+                    continue
+                if grid[r + c1r][q + c1q] == EMPTY and grid[r + c2r][q + c2q] == EMPTY:
+                    extensions.add((tq, tr))
+    return extensions

@@ -102,6 +102,20 @@ class MCTSTest(unittest.TestCase):
         self.assertEqual(board.grid, before_grid)
         self.assertEqual(board.history, before_history)
 
+    def test_mcts_lazy_child_creation_only_instantiates_visited_children(self):
+        import torch
+        from ai.mcts import MCTS
+
+        class UniformModel(torch.nn.Module):
+            def forward(self, state):
+                return torch.zeros(state.shape[0], 121), torch.zeros(state.shape[0])
+
+        result = MCTS(UniformModel(), simulations=5, time_limit_ms=1000).search_result(
+            HexBoard(), RED
+        )
+        # 5 次模拟最多只会惰性实例化 5 个根节点子节点，而非一次性复制 121 个棋盘
+        self.assertLessEqual(len(result.root.children), 5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

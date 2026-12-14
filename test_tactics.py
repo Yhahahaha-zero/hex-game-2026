@@ -4,11 +4,13 @@ import unittest
 
 from ai.tactics import (BRIDGE_WEIGHT, DOUBLE_BRIDGE_WEIGHT,
                         MUSTPLAY_WEIGHT, block_multiple_threats,
-                        boundary_bridge_bonus, bridge_mustplay_cells,
-                        bridge_score_map, creates_double_threat,
-                        double_bridge_cells, find_bridge_states,
-                        find_bridges, find_double_threat_moves,
-                        hex_distance, key_path_cells,
+                        boundary_bridge_bonus, bridge_extension_cells,
+                        bridge_mustplay_cells, bridge_score_map,
+                        creates_double_threat, dead_cells,
+                        double_bridge_cells, edge_bridge_mustplay_cells,
+                        find_bridge_states, find_bridges,
+                        find_double_threat_moves, hex_distance,
+                        is_dead_cell, key_path_cells,
                         opponent_double_threat_replies, opponent_threats,
                         shortest_path_key_cells, shortest_path_key_weights)
 from hex_ai import winning_moves
@@ -128,6 +130,39 @@ class TacticsTest(unittest.TestCase):
         self.assertTrue(cells)
         self.assertEqual(weights[(0, 0)], 2)
         self.assertTrue(all(board.is_empty(*cell) for cell in cells))
+
+    def test_dead_cell_patterns_and_corner_safety(self):
+        board = HexBoard()
+        # 顶边 (5, 0) 的下邻 (5, 1) 与 (4, 1) 被蓝方占据 -> 形成 2红(顶边)+2蓝(对侧) 死格
+        board.place(5, 1, BLUE)
+        board.place(4, 1, BLUE)
+        self.assertTrue(is_dead_cell(board, 5, 0))
+        self.assertIn((5, 0), dead_cells(board))
+
+        # 内部同色 4 连邻死格：围绕 (5, 5) 的前 4 个顺时针邻居全为红
+        for q, r in ((5, 4), (6, 4), (6, 5), (5, 6)):
+            board.place(q, r, RED)
+        self.assertTrue(is_dead_cell(board, 5, 5))
+
+        # 四角格保守不被判定为死格
+        for corner in ((0, 0), (10, 0), (0, 10), (10, 10)):
+            self.assertFalse(is_dead_cell(board, *corner))
+
+    def test_edge_bridge_mustplay_and_bridge_extensions(self):
+        board = HexBoard()
+        # 红方在顶边 2 路 (5, 1)，蓝方入侵 (5, 0) -> 必防点为 (6, 0)
+        board.place(5, 1, RED)
+        board.place(5, 0, BLUE)
+        self.assertEqual(edge_bridge_mustplay_cells(board, RED), {(6, 0)})
+
+        # 中心红子 (5, 5) 的 6 个标准跳格桥接延伸点应全部存在
+        ext_board = HexBoard()
+        ext_board.place(5, 5, RED)
+        extensions = bridge_extension_cells(ext_board, RED)
+        self.assertEqual(
+            extensions,
+            {(6, 3), (7, 4), (6, 6), (4, 7), (3, 6), (4, 4)},
+        )
 
 
 if __name__ == "__main__":

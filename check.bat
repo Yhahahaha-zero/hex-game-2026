@@ -17,9 +17,13 @@ if defined HEX_PYTHON if exist "%HEX_PYTHON%" (
     goto :python_found
 )
 if exist ".venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
-    set "PYTHON_ARGS="
-    goto :python_found
+    "%CD%\.venv\Scripts\python.exe" -c "import pygame" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+    echo [WARN] .venv lacks pygame; checking system Python...
 )
 
 for /f "delims=" %%P in ('where py 2^>nul') do (

@@ -79,45 +79,6 @@ from ai.memory.league import (
     run_league,
     update_elo,
 )
-from ai.memory.orchestrator import (
-    LearningOrchestrator,
-    OrchestratorConfig,
-    readiness,
-)
-from ai.memory.drift import DriftThresholds, build_drift_snapshot
-from ai.memory.deployment import (
-    DeploymentError,
-    activate_deployment,
-    build_deployment_manifest,
-    rollback_deployment,
-    validate_deployment_manifest,
-)
-from ai.memory.trust import (
-    TRUST_FEATURE_VERSION,
-    MemoryTrustFeatures,
-    MemoryTrustModel,
-    evaluate_trust,
-    load_trust_model,
-    save_trust_model,
-)
-from ai.memory.active_learning import (
-    ActiveLearningScore,
-    persist_candidates,
-    score_candidate,
-    select_candidates,
-)
-from ai.memory.league import (
-    LeagueEntry,
-    OpponentSpec,
-    build_league_table,
-    run_league,
-    update_elo,
-)
-from ai.memory.orchestrator import (
-    LearningOrchestrator,
-    OrchestratorConfig,
-    readiness,
-)
 from ai.memory.drift import DriftThresholds, build_drift_snapshot
 from ai.memory.deployment import (
     DeploymentError,
@@ -149,13 +110,6 @@ from ai.memory.retrieval_policy import (
 )
 from ai.memory.selfplay import SelfPlayMatchResult, play_memory_match, run_selfplay_series
 from ai.memory.status import build_memory_status
-from ai.memory.dataset import (
-    DATASET_SCHEMA_VERSION,
-    DatasetExport,
-    build_memory_dataset,
-    load_memory_dataset,
-    split_match_ids,
-)
 from ai.memory.model_registry import (
     ModelPromotionError,
     PromotionGate,
@@ -177,6 +131,29 @@ from ai.memory.validator import (
     validate_all,
     validate_match,
 )
+
+# 依赖可选 PyTorch 的数据集/编排符号采用延迟导入，避免纯对局环境因缺少 torch 启动崩溃
+_LAZY_EXPORTS = {
+    "DATASET_SCHEMA_VERSION": ("ai.memory.dataset", "DATASET_SCHEMA_VERSION"),
+    "DatasetExport": ("ai.memory.dataset", "DatasetExport"),
+    "build_memory_dataset": ("ai.memory.dataset", "build_memory_dataset"),
+    "load_memory_dataset": ("ai.memory.dataset", "load_memory_dataset"),
+    "split_match_ids": ("ai.memory.dataset", "split_match_ids"),
+    "LearningOrchestrator": ("ai.memory.orchestrator", "LearningOrchestrator"),
+    "OrchestratorConfig": ("ai.memory.orchestrator", "OrchestratorConfig"),
+    "readiness": ("ai.memory.orchestrator", "readiness"),
+}
+
+
+def __getattr__(name):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    from importlib import import_module
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
 
 __all__ = [
     "TRUST_FEATURE_VERSION",

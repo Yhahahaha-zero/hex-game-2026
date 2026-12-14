@@ -8,14 +8,28 @@ if not exist "hex_game.py" (
     exit /b 1
 )
 
-rem Find a Python interpreter that can actually run pip.
+rem Find a Python interpreter that can run pygame or pip.
 rem A py.exe launcher may exist without any registered Python installation.
 set "PYTHON_EXE="
 set "PYTHON_ARGS="
 if exist ".venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
-    set "PYTHON_ARGS="
-    goto :python_found
+    "%CD%\.venv\Scripts\python.exe" -c "import pygame" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+    "%CD%\.venv\Scripts\python.exe" -m pip --version >nul 2>nul
+    if errorlevel 1 (
+        "%CD%\.venv\Scripts\python.exe" -m ensurepip --default-pip >nul 2>nul
+    )
+    "%CD%\.venv\Scripts\python.exe" -m pip --version >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+    echo [WARN] .venv exists but lacks pygame and pip; falling back to system Python...
 )
 
 for /f "delims=" %%P in ('where py 2^>nul') do (

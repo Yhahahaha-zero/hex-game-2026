@@ -5,8 +5,10 @@ import unittest
 
 from ai.evaluation import (BLOCK_WEIGHT, INF, OWN_WEIGHT,
                            candidate_distance_score, clone_board,
-                           connection_cost, heuristic_score_map, score_move,
-                           score_moves, shortest_path_cells)
+                           connection_cost, evaluate_position,
+                           heuristic_score_map, score_move,
+                           score_moves, shortest_path_cells,
+                           two_distance_cost, two_distance_potentials)
 from hex_board import BLUE, EMPTY, HexBoard, RED
 
 
@@ -122,6 +124,38 @@ class EvaluationTest(unittest.TestCase):
 
         self.assertEqual(len(scores), 121)
         self.assertLess(min(timings), 20.0, f"121 点评分耗时: {timings}")
+
+    def test_two_distance_and_normalized_position_evaluation(self):
+        board = HexBoard()
+        empty_eval = evaluate_position(board, RED)
+        self.assertGreaterEqual(empty_eval, -1.0)
+        self.assertLessEqual(empty_eval, 1.0)
+        self.assertAlmostEqual(empty_eval, 0.0, places=5)
+
+        potentials = two_distance_potentials(board, RED)
+        self.assertEqual(len(potentials), 121)
+
+        # 中心 (5, 5) 位于短对角线 q + r = 10，红方落子后 Two-Distance 立即由 11 降至 10
+        board.place(5, 5, RED)
+        self.assertLess(two_distance_cost(board, RED), two_distance_cost(HexBoard(), RED))
+        self.assertGreater(evaluate_position(board, RED), 0.0)
+        self.assertLess(evaluate_position(board, BLUE), 0.0)
+
+        # 红方建桥靠近顶边 (9, 1)（同样位于短对角线）：与顶边形成 (9, 0)/(10, 0) 双翼桥
+        bridge_board = HexBoard()
+        bridge_board.place(9, 1, RED)
+        self.assertLess(
+            two_distance_cost(bridge_board, RED),
+            two_distance_cost(HexBoard(), RED),
+        )
+
+        # 红方已连通时 two_distance_cost 为 0，evaluate_position 为 +1.0
+        won_board = HexBoard()
+        for r in range(11):
+            won_board.place(0, r, RED)
+        self.assertEqual(two_distance_cost(won_board, RED), 0)
+        self.assertEqual(evaluate_position(won_board, RED), 1.0)
+        self.assertEqual(evaluate_position(won_board, BLUE), -1.0)
 
 
 if __name__ == "__main__":
