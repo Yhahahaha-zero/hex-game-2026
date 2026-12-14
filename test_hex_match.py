@@ -97,6 +97,11 @@ class HexMatchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             hm.run_match(0, BasicAI(), BasicAI(), quiet=True)
 
+    def test_default_records_file_points_to_artifacts(self):
+        parts = Path(hm.RECORDS_FILE).parts
+        self.assertIn("artifacts", parts)
+        self.assertNotIn("hex_game", parts)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -221,8 +221,16 @@ def _validate_game(game, expected_game_no, teams):
         result_color = result.get("winner_color")
         _require(result_color in (RED, BLUE),
                  f"第 {expected_game_no} 局 result 颜色非法")
-        _require(result_color == winner_color,
-                 f"第 {expected_game_no} 局声明胜者与实际连通结果不一致")
+        result_reason = result.get("reason", "connect")
+        _require(isinstance(result_reason, str),
+                 f"第 {expected_game_no} 局 result reason 非法")
+        if winner_color is not None:
+            _require(result_color == winner_color,
+                     f"第 {expected_game_no} 局声明胜者与实际连通结果不一致")
+        else:
+            is_adjudicated = bool(result_reason.strip()) and result_reason != "connect"
+            _require(is_adjudicated,
+                     f"第 {expected_game_no} 局声明胜者与实际连通结果不一致")
         expected_side = _expected_side(teams, expected_game_no, result_color)
         if expected_side is not None:
             _require(result.get("winner_side") == expected_side,
@@ -376,15 +384,31 @@ class ReplaySession:
         games = document["games"]
         if game_no is None:
             game_no = games[-1]["game"]
-        game = next((item for item in games if item["game"] == game_no), None)
+        self.game_no = None
+        self.moves = []
+        self.result = None
+        self.step = 0
+        self.board = HexBoard()
+        self.last_move = None
+        self._win_path = None
+        self.switch_game(game_no)
+
+    @property
+    def available_games(self):
+        return tuple(item["game"] for item in self.document["games"])
+
+    def switch_game(self, game_no):
+        game = next(
+            (item for item in self.document["games"] if item["game"] == game_no),
+            None,
+        )
         if game is None:
             raise RecordValidationError(f"记录中不存在第 {game_no} 局")
         self.game_no = game_no
         self.moves = list(game["moves"])
-        self.step = 0
-        self.board = HexBoard()
-        self.last_move = None
+        self.result = dict(game["result"]) if game.get("result") else None
         self.goto(0)
+        return self.board
 
     @property
     def record_status(self):
@@ -397,6 +421,11 @@ class ReplaySession:
     @property
     def finished(self):
         return self.step >= self.total_moves
+
+    @property
+    def win_path(self):
+        """复盘到达连通终局时返回获胜路径，供 UI 高亮。"""
+        return self._win_path
 
     def goto(self, step):
         step = max(0, min(int(step), self.total_moves))
@@ -418,8 +447,14 @@ class ReplaySession:
             self.last_move = (
                 move["q"], move["r"], move["color"], move.get("reason", "")
             )
+            winner_color = move["color"]
+            self._win_path = (
+                board.winning_path(winner_color)
+                if board.has_won(winner_color) else None
+            )
         else:
             self.last_move = None
+            self._win_path = None
 
     def next(self):
         if not self.finished:

@@ -315,5 +315,44 @@ class UITest(unittest.TestCase):
         game.on_click(game.vision_panel.close_button.center)
         self.assertFalse(game.vision_panel.visible)
 
+    def test_replay_win_path_and_game_switch(self):
+        import hex_game as hg
+        from game_records import save_match_record
+
+        game = hg.HexGame()
+        game.start_mode(1)
+        for row in range(11):
+            game.apply_move(0, row)
+            if row < 10:
+                game.apply_move(10, row)
+        game.advance_match()
+        game.apply_move(5, 5)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "two_games.json"
+            saved = save_match_record(
+                game.engine,
+                game.mode,
+                game._player_labels(),
+                game.timer,
+                path=path,
+            )
+            with patch("hex_game.latest_record", return_value=saved):
+                game.start_replay()
+            self.assertEqual(game.replay.game_no, 2)
+            self.assertTrue(game.replay_switch_game())
+            self.assertEqual(game.replay.game_no, 1)
+            game.replay.goto(game.replay.total_moves)
+            self.assertIsNotNone(game.replay.win_path)
+            game.draw()
+
+    def test_start_screen_uses_canvas_mouse_coords_when_scaled(self):
+        import hex_game as hg
+
+        game = hg.HexGame()
+        game._resize_window(600, 650)
+        with patch.object(game, "_to_canvas", wraps=game._to_canvas) as spy:
+            game.draw()
+            self.assertGreaterEqual(spy.call_count, 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -239,23 +239,52 @@ class HexEngine:
         return tuple(dict(item) for item in self.history if item["game"] == target)
 
     def can_undo(self):
-        """当前局是否存在可以悔棋的落子。"""
-        return bool(self.game_moves())
+        """当前局是否存在可以悔棋的落子，或可撤销的非连通裁判裁定。"""
+        return bool(self.game_moves()) or (
+            self._state in (STATE_GAME_OVER, STATE_MATCH_OVER)
+            and self._end_reason is not None
+            and self._end_reason != "connect"
+        )
+
+    def _revert_end_state(self):
+        """恢复当前局的终局比分与结果标记到进行中。"""
+        if self._state in (STATE_GAME_OVER, STATE_MATCH_OVER):
+            if self._winner_side is not None and self.scores[self._winner_side] > 0:
+                self.scores[self._winner_side] -= 1
+            if self.results and self.results[-1]["game"] == self._game_no:
+                self.results.pop()
+        self._state = STATE_PLAYING
+        self._winner_color = None
+        self._winner_side = None
+        self._win_path = None
+        self._end_reason = None
 
     def undo_move(self, count=1):
-        """悔棋最近 count 手，并同步恢复引擎状态。"""
+        """悔棋最近 count 手（若为裁判裁定终局，先撤销裁定），并同步恢复引擎状态。"""
         if count < 1:
             raise ValueError("悔棋手数必须 >= 1")
+
+        remaining = int(count)
+        undone = 0
+
+        # 非连通裁定（如超时/判负）终局时，优先撤销裁定本身而不误删正常落子
+        if (self._state in (STATE_GAME_OVER, STATE_MATCH_OVER)
+                and self._end_reason is not None
+                and self._end_reason != "connect"):
+            self._revert_end_state()
+            remaining -= 1
+            undone += 1
+            if remaining <= 0:
+                return undone
 
         current_moves = [
             move for move in self.history
             if move["game"] == self._game_no
         ]
-
         if not current_moves:
-            return 0
+            return undone
 
-        actual_count = min(int(count), len(current_moves))
+        actual_count = min(remaining, len(current_moves))
 
         for _ in range(actual_count):
             # 当前最后一手
@@ -268,26 +297,14 @@ class HexEngine:
             # 从引擎历史撤销
             self.history.pop()
 
-            # 如果撤销的是胜负手，需要恢复比分和结果
-            if self._state in (STATE_GAME_OVER, STATE_MATCH_OVER):
-                if self._winner_side is not None:
-                    if self.scores[self._winner_side] > 0:
-                        self.scores[self._winner_side] -= 1
-
-                if self.results and self.results[-1]["game"] == self._game_no:
-                    self.results.pop()
-
-            # 恢复到进行中
-            self._state = STATE_PLAYING
-            self._winner_color = None
-            self._winner_side = None
-            self._win_path = None
-            self._end_reason = None
+            # 如果撤销的是胜负手，恢复比分、结果与进行中状态
+            self._revert_end_state()
 
             # 撤销谁的棋，就轮到谁重新下
             self._turn = move["color"]
 
             # 下一手仍然使用被撤销的手数编号
             self._move_no = move["no"]
+            undone += 1
 
-        return actual_count
+        return undone

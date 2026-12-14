@@ -184,7 +184,7 @@ class OverlayRenderer:
             y += 31
 
         self.game.mode_buttons = []
-        mouse = pygame.mouse.get_pos()
+        mouse = self.game._to_canvas(pygame.mouse.get_pos())
         card_x = center_x - 220
         y = 410
         for index, mode in enumerate(sorted(GameMode)):
@@ -307,6 +307,8 @@ class OverlayRenderer:
             return
         cx = BOARD_W // 2
         text = f"复盘第 {game.replay.game_no} 局 · {game.replay.step}/{game.replay.total_moves} 手"
+        if len(game.replay.available_games) > 1:
+            text += " · Tab 切局"
         surface = game.font_m.render(text, True, theme.GOLD_DEEP)
         rect = surface.get_rect(center=(cx, 104))
         panel = pygame.Surface((rect.width + 36, rect.height + 18), pygame.SRCALPHA)

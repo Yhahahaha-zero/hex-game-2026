@@ -14,10 +14,11 @@ HexEngine 负责，不在自动对局或复盘流程中复制规则逻辑。
   py hex_match.py --replay 7 --speed 0.3   # 每 0.3 秒自动走一步
   py hex_match.py --replay-lost red        # 依次复现红方失败的全部棋局
 
-对局记录保存在 hex_records.json（UTF-8）。
+对局记录默认保存在 artifacts/records/hex_records.json（UTF-8）。
 """
 import argparse
 import json
+from pathlib import Path
 import sys
 import time
 from datetime import datetime
@@ -26,7 +27,9 @@ from hex_board import RED, BLUE, COLOR_NAMES, IllegalMoveError, parse_cell
 from hex_ai import create_ai
 from hex_engine import HexEngine, STATE_PLAYING, STATE_GAME_OVER
 
-RECORDS_FILE = "hex_records.json"
+PROJECT_ROOT = Path(__file__).resolve().parent
+WORKSPACE_ROOT = PROJECT_ROOT.parent
+RECORDS_FILE = WORKSPACE_ROOT / "artifacts" / "records" / "hex_records.json"
 
 
 def play_game(red_ai, blue_ai, move_time_limit_ms=500):
@@ -47,7 +50,7 @@ def play_game(red_ai, blue_ai, move_time_limit_ms=500):
             game.play_move(q, r, ms=elapsed_ms, reason=reason)
         except IllegalMoveError as exc:
             raise IllegalMoveError(
-                f"{getattr(ai, 'name', type(ai).__name__)} ?????? "
+                f"{getattr(ai, 'name', type(ai).__name__)} 返回非法落子 "
                 f"{(q, r)!r}: {exc}"
             ) from exc
 
@@ -130,12 +133,14 @@ def run_match(n, red_ai, blue_ai, quiet=False, path=RECORDS_FILE):
 
 
 def save_records(doc, path=RECORDS_FILE):
-    with open(path, "w", encoding="utf-8") as stream:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8") as stream:
         json.dump(doc, stream, ensure_ascii=False, indent=1)
 
 
 def load_records(path=RECORDS_FILE):
-    with open(path, "r", encoding="utf-8") as stream:
+    with Path(path).open("r", encoding="utf-8") as stream:
         return json.load(stream)
 
 
@@ -191,8 +196,10 @@ def main(argv=None):
         description="海克斯棋 AI 对 AI 自动对局：统计、记录、复盘、耗时",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--games", type=int, default=100, help="对局数量")
-    parser.add_argument("--ai-red", choices=("random", "basic"), default="basic", help="红方 AI")
-    parser.add_argument("--ai-blue", choices=("random", "basic"), default="basic", help="蓝方 AI")
+    parser.add_argument("--ai-red", choices=("random", "basic", "strategic", "hybrid"),
+                        default="basic", help="红方 AI")
+    parser.add_argument("--ai-blue", choices=("random", "basic", "strategic", "hybrid"),
+                        default="basic", help="蓝方 AI")
     parser.add_argument("--list", action="store_true", help="列出已保存的对局记录")
     parser.add_argument("--replay", type=int, metavar="ID", help="复现指定编号的对局")
     parser.add_argument("--replay-lost", choices=("red", "blue"),

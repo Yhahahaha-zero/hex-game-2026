@@ -4,7 +4,7 @@ import math
 
 import pygame
 
-from hex_board import BLUE, COLS, EMPTY, RED, ROWS
+from hex_board import BLUE, COLS, EMPTY, RED, ROWS, cell_name
 from ui import theme
 
 
@@ -361,6 +361,26 @@ class BoardRenderer:
                 ghost,
                 (cx - ghost.get_width() / 2, cy - ghost.get_height() / 2),
             )
+        self.draw_hover_coord(screen, hover, preview_color)
+
+    def draw_hover_coord(self, screen, hover, preview_color=None):
+        """在悬停格附近绘制先纵后横坐标提示（如 6F）。"""
+        cx, cy = cell_center(*hover)
+        label = cell_name(*hover)
+        accent = self.main_color(preview_color) if preview_color in self.CC else theme.GOLD_DEEP
+        text_surf = self.font_s.render(label, True, theme.TEXT_CLR)
+        pad_x, pad_y = 8, 3
+        badge_w = text_surf.get_width() + pad_x * 2
+        badge_h = text_surf.get_height() + pad_y * 2
+        bx = max(14 + badge_w / 2, min(BOARD_W - 14 - badge_w / 2, cx))
+        by = cy - SIZE - 14
+        if by - badge_h / 2 < 70:
+            by = cy + SIZE + 14
+        rect = pygame.Rect(0, 0, badge_w, badge_h)
+        rect.center = (int(round(bx)), int(round(by)))
+        theme.rrect(screen, rect, theme.PANEL, 7)
+        pygame.draw.rect(screen, accent, rect, 1, border_radius=7)
+        screen.blit(text_surf, text_surf.get_rect(center=rect.center))
 
     def draw_ripples(self, screen, ripples, now_ms):
         if not ripples:
@@ -399,7 +419,7 @@ class BoardRenderer:
     def draw_win_highlight(self, screen, win_path, now_ms=0, win_started_at=None):
         if not win_path:
             return
-        cells = list(reversed(win_path))
+        cells = list(win_path)
         centers = [cell_center(q, r) for q, r in cells]
         count = len(centers)
         step = 70

@@ -185,6 +185,23 @@ class HexNotationTest(unittest.TestCase):
         self.assertEqual((notation.moves[0].q, notation.moves[0].r), (4, 4))
         self.assertEqual(notation.moves[1].color, BLUE)
 
+    def test_export_adjudicated_game_without_board_connection(self):
+        engine = HexEngine("红队", "蓝队")
+        engine.play_move(5, 5)
+        engine.force_win(BLUE, "超时")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "adjudicated.txt"
+            saved = export_game_txt(
+                engine,
+                time_location="2026.10.25 14:00 成都",
+                event_name="课程设计赛",
+                path=path,
+            )
+            self.assertTrue(saved.exists())
+            parsed = load_notation(saved, verify_result=False)
+            self.assertEqual(parsed.metadata.result, "后手胜")
+            self.assertEqual(len(parsed.moves), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

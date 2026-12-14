@@ -306,6 +306,27 @@ class HexEngineTest(unittest.TestCase):
         # 再次没有棋子
         self.assertFalse(engine.can_undo())
 
+    def test_undo_force_win_preserves_existing_moves_and_supports_zero_moves(self):
+        """裁判裁定终局后悔棋：0 手裁定可撤销，有落子裁定只撤销裁定不误删落子。"""
+        engine = self.engine
+        engine.force_win(RED, "超时")
+        self.assertTrue(engine.can_undo())
+        self.assertEqual(engine.match_score["玩家A"], 1)
+        self.assertEqual(engine.undo_move(1), 1)
+        self.assertEqual(engine.state, STATE_PLAYING)
+        self.assertEqual(engine.match_score["玩家A"], 0)
+        self.assertEqual(engine.results, [])
+        self.assertEqual(engine.current_color, RED)
+
+        engine.play_move(5, 5)
+        engine.force_win(BLUE, "非法落子")
+        self.assertEqual(engine.match_score["玩家B"], 1)
+        self.assertEqual(engine.undo_move(1), 1)
+        self.assertEqual(engine.state, STATE_PLAYING)
+        self.assertEqual(engine.match_score["玩家B"], 0)
+        self.assertEqual(len(engine.game_moves()), 1)
+        self.assertEqual(engine.current_color, BLUE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

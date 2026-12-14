@@ -182,6 +182,37 @@ class RecordValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(RecordValidationError, "JSON"):
                 load_record(path)
 
+    def test_force_win_record_validation_and_replay_features(self):
+        from game_records import build_match_record
+
+        adjudicated = HexEngine("红队", "蓝队")
+        adjudicated.play_move(5, 5)
+        adjudicated.force_win(BLUE, "超时")
+        doc = build_match_record(adjudicated, GameMode.HUMAN_VS_HUMAN, LABELS)
+        self.assertTrue(validate_match_record(doc))
+
+        # 伪造 connect 胜负仍应被拒绝
+        fake_connect = deepcopy(doc)
+        fake_connect["games"][0]["result"]["reason"] = "connect"
+        refresh_record_integrity(fake_connect)
+        with self.assertRaisesRegex(RecordValidationError, "实际连通结果"):
+            validate_match_record(fake_connect)
+
+        # 双局复盘支持胜路高亮和切局
+        two_game_doc = build_match_record(
+            completed_engine(second_game=True), GameMode.HUMAN_VS_HUMAN, LABELS
+        )
+        replay = ReplaySession(two_game_doc)
+        self.assertEqual(replay.available_games, (1, 2))
+        self.assertEqual(replay.game_no, 2)
+        self.assertIsNone(replay.win_path)
+        replay.goto(replay.total_moves)
+        self.assertIsNotNone(replay.win_path)
+        replay.switch_game(1)
+        self.assertEqual(replay.game_no, 1)
+        self.assertEqual(replay.step, 0)
+        self.assertIsNone(replay.win_path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

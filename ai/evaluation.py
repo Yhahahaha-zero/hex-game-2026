@@ -7,18 +7,20 @@
 from collections import deque
 from functools import lru_cache
 
-from hex_board import BLUE, EMPTY, HexBoard, RED
+from hex_board import BLUE, DIRS, EMPTY, HexBoard, RED
 
 
 INF = float("inf")
 OWN_WEIGHT = 3.0
 BLOCK_WEIGHT = 2.0
 WIN_SCORE = 100_000.0
-DIRECTIONS = ((1, 0), (-1, 0), (1, -1), (0, -1), (0, 1), (-1, 1))
+DIRECTIONS = DIRS
 
 
 def clone_board(board):
     """轻量复制 HexBoard，供 AI 试下使用。"""
+    if hasattr(board, "clone"):
+        return board.clone()
     copied = HexBoard()
     copied.grid = [row[:] for row in board.grid]
     copied.history = list(board.history)

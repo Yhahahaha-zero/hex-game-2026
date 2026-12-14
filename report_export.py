@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pygame
 
-from hex_board import COLOR_NAMES
+from hex_board import COLOR_NAMES, cell_name
 from game_records import save_match_record
 
 
@@ -50,9 +50,17 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
     search_rows = []
     for index, item in enumerate(search_stats or (), 1):
         move = item.get("move")
+        cell = ""
+        q = ""
+        r = ""
+        if move and len(move) == 2:
+            q, r = move[0], move[1]
+            cell = cell_name(q, r)
         search_rows.append({
             "rank": index,
-            "move": f"{move[0]},{move[1]}" if move else "",
+            "cell": cell,
+            "q": q,
+            "r": r,
             "visits": item.get("visits", 0),
             "prior": item.get("prior", 0),
             "value": item.get("value", 0),
@@ -60,7 +68,9 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
     stats_path = None
     if search_rows:
         stats_path = report_dir / "mcts_stats.csv"
-        _write_csv(stats_path, search_rows, ["rank", "move", "visits", "prior", "value"])
+        _write_csv(stats_path, search_rows, [
+            "rank", "cell", "q", "r", "visits", "prior", "value",
+        ])
 
     timer_values = timer.snapshot() if timer else {}
     summary = {

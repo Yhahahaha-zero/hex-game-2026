@@ -77,6 +77,9 @@ class P2Test(unittest.TestCase):
             self.assertTrue(paths["summary_json"].exists())
             self.assertTrue(paths["moves_csv"].exists())
             self.assertTrue(paths["mcts_csv"].exists())
+            mcts_text = paths["mcts_csv"].read_text(encoding="utf-8-sig")
+            self.assertIn("cell", mcts_text.splitlines()[0])
+            self.assertIn("7G", mcts_text)
             self.assertTrue(paths["screenshot"].exists())
 
     def test_window_size_and_mouse_coordinate_adapter(self):

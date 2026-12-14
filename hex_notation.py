@@ -333,8 +333,11 @@ def notation_from_engine(engine, time_location, event_name, game_no=None,
         event_name=event_name,
     ))
     notation = HexNotation(metadata=metadata, moves=notation_moves)
+    is_connect = result_record.get("reason", "connect") == "connect"
     _validate_move_sequence(
-        notation.moves, verify_result=True, expected_result=metadata.result
+        notation.moves,
+        verify_result=is_connect,
+        expected_result=metadata.result,
     )
     return notation
 
@@ -343,6 +346,11 @@ def export_game_txt(engine, time_location, event_name, game_no=None,
                     output_dir=None, path=None, red_team=None, blue_team=None,
                     marks=None):
     """Export one completed HexEngine game to a formal GB2312 TXT file."""
+    target_game = engine.game_no if game_no is None else int(game_no)
+    result_record = next(
+        (item for item in engine.results if item["game"] == target_game),
+        None,
+    )
     notation = notation_from_engine(
         engine,
         time_location=time_location,
@@ -355,7 +363,11 @@ def export_game_txt(engine, time_location, event_name, game_no=None,
     if path is None:
         output_dir = Path(output_dir or NOTATION_DIR)
         path = output_dir / default_notation_filename(notation.metadata)
-    text = notation_to_text(notation)
+    is_connect = (
+        result_record is None
+        or result_record.get("reason", "connect") == "connect"
+    )
+    text = notation_to_text(notation, verify_result=is_connect)
     return save_notation_text(text, path)
 
 

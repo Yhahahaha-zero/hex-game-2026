@@ -9,6 +9,7 @@
 公开棋盘操作对非法坐标、非法颜色和非法落子统一抛出 IllegalMoveError。
 parse_cell() 是输入解析函数，非法文本仍按约定返回 None。
 """
+import random
 import re
 from collections import deque
 
@@ -18,7 +19,30 @@ EMPTY, RED, BLUE = 0, 1, 2
 COLOR_NAMES = {RED: "红", BLUE: "蓝"}
 
 # 平顶六边形轴向坐标（q=列, r=行）的六个邻居方向
+# 与二维数组 (r, c) 中的 6 邻接偏移 [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, 1), (1, -1)] 一一对应
 DIRS = ((1, 0), (-1, 0), (1, -1), (0, -1), (0, 1), (-1, 1))
+
+# 预计算 11×11 只读邻接表（键为扁平索引 r * COLS + q，值为邻居 (nq, nr) 元组）
+NEIGHBOR_TABLE = tuple(
+    tuple(
+        (q + dq, r + dr)
+        for dq, dr in DIRS
+        if 0 <= q + dq < COLS and 0 <= r + dr < ROWS
+    )
+    for r in range(ROWS)
+    for q in range(COLS)
+)
+
+
+def _build_zobrist_table():
+    rng = random.Random(20261111)
+    return {
+        RED: tuple(rng.getrandbits(64) for _ in range(ROWS * COLS)),
+        BLUE: tuple(rng.getrandbits(64) for _ in range(ROWS * COLS)),
+    }
+
+
+_ZOBRIST_TABLE = _build_zobrist_table()
 
 
 class IllegalMoveError(ValueError):
@@ -48,6 +72,18 @@ def cell_name(q, r):
     return f"{r + 1}{chr(65 + q)}"
 
 
+def rc_to_qr(r, c):
+    """将 0-based (r, c) 行列坐标转换为内部轴向坐标 (q, r)。"""
+    _require_coord(c, r)
+    return c, r
+
+
+def qr_to_rc(q, r):
+    """将内部轴向坐标 (q, r) 转换为 0-based (r, c) 行列坐标。"""
+    _require_coord(q, r)
+    return r, q
+
+
 def parse_cell(s, strict=True):
     """解析坐标文本，返回 (q, r)；非法返回 None。
 
@@ -73,46 +109,89 @@ def parse_cell(s, strict=True):
     return (q, r) if 0 <= q < COLS and 0 <= r < ROWS else None
 
 
-class _DSU:
-    """带边界掩码的并查集，用于 O(αN) 的连通性判定。"""
+def _edge_mask(q, r, player):
+    """返回坐标 (q, r) 归属 player 边界的位掩码（四角格同时归属相邻两条边界）。"""
+    if player == RED:
+        return (1 if r == 0 else 0) | (2 if r == ROWS - 1 else 0)
+    return (1 if q == 0 else 0) | (2 if q == COLS - 1 else 0)
 
-    def __init__(self, board, player):
-        _require_color(player)
+
+class _DSU:
+    """带边界掩码、按秩合并与路径压缩的增量并查集，支持 O(α(N)) 合并与 O(1) 判胜。"""
+
+    def __init__(self, board=None, player=None):
         n = ROWS * COLS
         self.parent = list(range(n))
+        self.rank = [0] * n
         self.mask = [0] * n
+        self.connected = False
+        if board is None:
+            return
+        _require_color(player)
+        self.player = player
+        grid = board.grid
         for r in range(ROWS):
+            row = grid[r]
+            row_offset = r * COLS
             for q in range(COLS):
-                if board.grid[r][q] != player:
+                if row[q] != player:
                     continue
-                idx = r * COLS + q
-                if player == RED:
-                    self.mask[idx] = ((1 if r == 0 else 0)
-                                      | (2 if r == ROWS - 1 else 0))
-                else:
-                    self.mask[idx] = ((1 if q == 0 else 0)
-                                      | (2 if q == COLS - 1 else 0))
+                idx = row_offset + q
+                edge = _edge_mask(q, r, player)
+                self.mask[idx] = edge
+                if edge == 3:
+                    self.connected = True
         for r in range(ROWS):
+            row = grid[r]
+            row_offset = r * COLS
             for q in range(COLS):
-                idx = r * COLS + q
-                if board.grid[r][q] != player:
+                if row[q] != player:
                     continue
-                for nq, nr in board.neighbors(q, r):
-                    if board.grid[nr][nq] == player:
+                idx = row_offset + q
+                for nq, nr in NEIGHBOR_TABLE[idx]:
+                    if grid[nr][nq] == player:
                         self.union(idx, nr * COLS + nq)
 
+    def copy(self):
+        cloned = _DSU()
+        cloned.player = getattr(self, "player", None)
+        cloned.parent = self.parent[:]
+        cloned.rank = self.rank[:]
+        cloned.mask = self.mask[:]
+        cloned.connected = self.connected
+        return cloned
+
     def find(self, x):
-        while self.parent[x] != x:
-            self.parent[x] = self.parent[self.parent[x]]
-            x = self.parent[x]
+        parent = self.parent
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
         return x
 
     def union(self, a, b):
         root_a, root_b = self.find(a), self.find(b)
         if root_a == root_b:
             return
-        self.parent[root_a] = root_b
-        self.mask[root_b] |= self.mask[root_a]
+        if self.rank[root_a] < self.rank[root_b]:
+            root_a, root_b = root_b, root_a
+        self.parent[root_b] = root_a
+        if self.rank[root_a] == self.rank[root_b]:
+            self.rank[root_a] += 1
+        combined = self.mask[root_a] | self.mask[root_b]
+        self.mask[root_a] = combined
+        if combined == 3:
+            self.connected = True
+
+    def add_stone(self, grid, q, r, player):
+        """增量落子更新：O(α(N)) 合并新落子与其同色邻居并维护连通标记。"""
+        idx = r * COLS + q
+        edge = _edge_mask(q, r, player)
+        self.mask[idx] = edge
+        if edge == 3:
+            self.connected = True
+        for nq, nr in NEIGHBOR_TABLE[idx]:
+            if grid[nr][nq] == player:
+                self.union(idx, nr * COLS + nq)
 
 
 class HexBoard:
@@ -122,6 +201,24 @@ class HexBoard:
         self.grid = [[EMPTY] * COLS for _ in range(ROWS)]
         self.history = []
         self._dsu_cache = {RED: None, BLUE: None}
+        self._zobrist_hash = 0
+
+    @property
+    def zobrist_hash(self):
+        """返回当前棋盘状态的 64-bit 增量 Zobrist 哈希。"""
+        return self._zobrist_hash
+
+    def clone(self):
+        """轻量克隆棋盘，连同已缓存的增量并查集与 Zobrist 哈希一并复制。"""
+        copied = type(self)()
+        copied.grid = [row[:] for row in self.grid]
+        copied.history = list(self.history)
+        copied._zobrist_hash = self._zobrist_hash
+        copied._dsu_cache = {
+            color: (dsu.copy() if dsu is not None else None)
+            for color, dsu in self._dsu_cache.items()
+        }
+        return copied
 
     def in_range(self, q, r):
         """坐标是否位于棋盘内。该谓词对非整数输入返回 False。"""
@@ -131,10 +228,7 @@ class HexBoard:
     def neighbors(self, q, r):
         """返回与 (q, r) 共边的六边形邻居；非法坐标抛出 IllegalMoveError。"""
         _require_coord(q, r)
-        for dq, dr in DIRS:
-            nq, nr = q + dq, r + dr
-            if self.in_range(nq, nr):
-                yield nq, nr
+        yield from NEIGHBOR_TABLE[r * COLS + q]
 
     def is_empty(self, q, r):
         """指定坐标是否为空；非法坐标抛出 IllegalMoveError。"""
@@ -149,7 +243,11 @@ class HexBoard:
             raise IllegalMoveError(f"位置已占用: {cell_name(q, r)}")
         self.grid[r][q] = player
         self.history.append((q, r, player))
-        self._dsu_cache[player] = None
+        idx = r * COLS + q
+        self._zobrist_hash ^= _ZOBRIST_TABLE[player][idx]
+        dsu = self._dsu_cache[player]
+        if dsu is not None:
+            dsu.add_stone(self.grid, q, r, player)
 
     def undo(self):
         """悔一步棋，供搜索时试下回退。"""
@@ -157,11 +255,12 @@ class HexBoard:
             return False
         q, r, player = self.history.pop()
         self.grid[r][q] = EMPTY
+        self._zobrist_hash ^= _ZOBRIST_TABLE[player][r * COLS + q]
         self._dsu_cache[player] = None
         return True
 
     def candidate_moves(self, player=None):
-        """返回搜索候选点。
+        """返回搜索候选点（按行列有序，保证跨运行确定性）。
 
         player 为 None 时返回全部空位；给定颜色时返回与该方棋子共边的空位。
         这是搜索剪枝接口，并不表示 Hex 规则只允许在这些位置落子。
@@ -174,14 +273,18 @@ class HexBoard:
         candidates = set()
         has_piece = False
         for r in range(ROWS):
+            row = self.grid[r]
+            row_offset = r * COLS
             for q in range(COLS):
-                if self.grid[r][q] != player:
+                if row[q] != player:
                     continue
                 has_piece = True
-                for nq, nr in self.neighbors(q, r):
+                for nq, nr in NEIGHBOR_TABLE[row_offset + q]:
                     if self.grid[nr][nq] == EMPTY:
                         candidates.add((nq, nr))
-        return empties if not has_piece else list(candidates)
+        if not has_piece:
+            return empties
+        return sorted(candidates, key=lambda move: (move[1], move[0]))
 
     def legal_moves(self, player=None):
         """兼容旧接口，等价于 candidate_moves()。"""
@@ -198,14 +301,7 @@ class HexBoard:
     def has_won(self, player):
         """player 是否已连通己方两条边界；非法颜色抛出 IllegalMoveError。"""
         _require_color(player)
-        dsu = self._dsu(player)
-        for r in range(ROWS):
-            for q in range(COLS):
-                idx = r * COLS + q
-                if (self.grid[r][q] == player
-                        and dsu.mask[dsu.find(idx)] == 3):
-                    return True
-        return False
+        return self._dsu(player).connected
 
     def would_win(self, q, r, player):
         """虚拟落子判断是否立即获胜，不修改棋盘。
@@ -217,19 +313,14 @@ class HexBoard:
         if self.grid[r][q] != EMPTY:
             raise IllegalMoveError(f"位置已占用: {cell_name(q, r)}")
         dsu = self._dsu(player)
-        if player == RED:
-            mask = ((1 if r == 0 else 0)
-                    | (2 if r == ROWS - 1 else 0))
-        else:
-            mask = ((1 if q == 0 else 0)
-                    | (2 if q == COLS - 1 else 0))
-        for nq, nr in self.neighbors(q, r):
+        mask = _edge_mask(q, r, player)
+        for nq, nr in NEIGHBOR_TABLE[r * COLS + q]:
             if self.grid[nr][nq] == player:
                 mask |= dsu.mask[dsu.find(nr * COLS + nq)]
         return mask == 3
 
     def winning_path(self, player, algo="bfs"):
-        """返回一条连接己方两侧边界的通路；未连通返回 None。
+        """返回一条从起始边界到目标边界的获胜通路；未连通返回 None。
 
         valid algo: bfs / dfs。非法颜色抛出 IllegalMoveError，
         未知算法抛出 ValueError。
@@ -254,7 +345,7 @@ class HexBoard:
                     or (player == BLUE and q == COLS - 1)):
                 goal = (q, r)
                 break
-            for nq, nr in self.neighbors(q, r):
+            for nq, nr in NEIGHBOR_TABLE[r * COLS + q]:
                 if (nq, nr) not in seen and self.grid[nr][nq] == player:
                     seen.add((nq, nr))
                     parent[(nq, nr)] = (q, r)
@@ -266,16 +357,17 @@ class HexBoard:
         while current is not None:
             path.append(current)
             current = parent.get(current)
+        path.reverse()
         return path
 
     def render_text(self, path=None):
-        """控制台文本棋盘；path 中非法坐标会抛出 IllegalMoveError。"""
+        """控制台平行四边形文本棋盘；path 中非法坐标会抛出 IllegalMoveError。"""
         path_set = set(path or ())
         for q, r in path_set:
             _require_coord(q, r)
-        lines = ["      " + "  ".join(chr(65 + q) for q in range(COLS))]
+        lines = ["     " + "  ".join(chr(65 + q) for q in range(COLS))]
         for r in range(ROWS):
-            indent = "  " if r % 2 == 1 else ""
+            indent = " " * (r + 1)
             chars = []
             for q in range(COLS):
                 value = self.grid[r][q]

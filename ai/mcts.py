@@ -65,6 +65,8 @@ class MCTS:
     @staticmethod
     def copy_board(board):
         """复制局面，搜索过程不修改正式棋盘。"""
+        if hasattr(board, "clone"):
+            return board.clone()
         new_board = type(board)()
         new_board.grid = [row[:] for row in board.grid]
         new_board.history = list(board.history)

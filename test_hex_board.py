@@ -2,7 +2,8 @@
 """HexBoard 边界校验、兼容接口和虚拟落子的单元测试。"""
 import unittest
 
-from hex_board import HexBoard, IllegalMoveError, RED, BLUE, EMPTY, cell_name
+from hex_board import (HexBoard, IllegalMoveError, RED, BLUE, EMPTY,
+                       NEIGHBOR_TABLE, cell_name, qr_to_rc, rc_to_qr)
 
 
 class HexBoardInterfaceTest(unittest.TestCase):
@@ -104,6 +105,74 @@ class HexBoardInterfaceTest(unittest.TestCase):
         self.assertTrue(self.board.undo())
         self.assertEqual(self.board.grid[5][5], EMPTY)
         self.assertFalse(self.board.undo())
+
+    def test_corner_cells_neighbors_and_boundary_membership(self):
+        # 四角格：(0,0)=1A(2邻), (10,0)=1K(3邻), (0,10)=11A(3邻), (10,10)=11K(2邻)
+        self.assertEqual(len(list(self.board.neighbors(0, 0))), 2)
+        self.assertEqual(len(list(self.board.neighbors(10, 0))), 3)
+        self.assertEqual(len(list(self.board.neighbors(0, 10))), 3)
+        self.assertEqual(len(list(self.board.neighbors(10, 10))), 2)
+        self.assertEqual(len(NEIGHBOR_TABLE), 121)
+
+        # 红方经 (0,0) 与 (0,10) 两个角格连通上下边界
+        for r in range(11):
+            self.board.place(0, r, RED)
+        path = self.board.winning_path(RED)
+        self.assertEqual(path[0], (0, 0))
+        self.assertEqual(path[-1], (0, 10))
+
+        # 蓝方经 (0,10) 或 (0,0) 与右边界连通左右边界
+        blue_board = HexBoard()
+        for q in range(11):
+            blue_board.place(q, 0, BLUE)
+        blue_path = blue_board.winning_path(BLUE)
+        self.assertEqual(blue_path[0], (0, 0))
+        self.assertEqual(blue_path[-1], (10, 0))
+
+    def test_incremental_dsu_clone_and_zobrist_hash(self):
+        # 先初始化 DSU 缓存再增量落子，验证增量合并与判胜正确
+        self.assertFalse(self.board.has_won(RED))
+        self.assertEqual(self.board.zobrist_hash, 0)
+
+        for r in range(10):
+            self.board.place(3, r, RED)
+        self.assertFalse(self.board.has_won(RED))
+        self.assertTrue(self.board.would_win(3, 10, RED))
+        h_before = self.board.zobrist_hash
+        self.assertNotEqual(h_before, 0)
+
+        cloned = self.board.clone()
+        self.assertEqual(cloned.zobrist_hash, h_before)
+        cloned.place(3, 10, RED)
+        self.assertTrue(cloned.has_won(RED))
+        self.assertFalse(self.board.has_won(RED))
+
+        self.board.place(3, 10, RED)
+        self.assertTrue(self.board.has_won(RED))
+        self.assertEqual(self.board.zobrist_hash, cloned.zobrist_hash)
+
+        self.board.undo()
+        self.assertFalse(self.board.has_won(RED))
+        self.assertEqual(self.board.zobrist_hash, h_before)
+
+    def test_rc_qr_conversion_deterministic_candidates_and_render_parallelogram(self):
+        self.assertEqual(rc_to_qr(4, 2), (2, 4))
+        self.assertEqual(qr_to_rc(2, 4), (4, 2))
+        with self.assertRaises(IllegalMoveError):
+            rc_to_qr(-1, 0)
+
+        self.board.place(5, 5, RED)
+        c1 = self.board.candidate_moves(RED)
+        c2 = self.board.candidate_moves(RED)
+        self.assertEqual(c1, c2)
+        self.assertEqual(c1, sorted(c1, key=lambda move: (move[1], move[0])))
+
+        lines = self.board.render_text().splitlines()
+        row1 = lines[1]
+        row2 = lines[2]
+        row3 = lines[3]
+        self.assertEqual(row2.index(".") - row1.index("."), 1)
+        self.assertEqual(row3.index(".") - row2.index("."), 1)
 
 
 if __name__ == "__main__":

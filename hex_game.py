@@ -809,6 +809,25 @@ class HexGame:
         if self.replay is not None:
             self.replay.previous()
 
+    def replay_switch_game(self, game_no=None):
+        if self.replay is None:
+            return False
+        games = self.replay.available_games
+        if not games:
+            return False
+        if game_no is None:
+            if len(games) <= 1:
+                return False
+            idx = games.index(self.replay.game_no)
+            target = games[(idx + 1) % len(games)]
+        else:
+            if game_no not in games:
+                return False
+            target = game_no
+        self.replay.switch_game(target)
+        self.panel_message = f"已切换至第 {self.replay.game_no} 局复盘"
+        return True
+
     # ---------- 输入 ----------
     def export_report(self):
         search_stats = self.last_search_stats
@@ -1194,6 +1213,10 @@ class HexGame:
                             self.replay_previous()
                         elif event.key in (pygame.K_RIGHT, pygame.K_SPACE):
                             self.replay_next()
+                        elif event.key == pygame.K_TAB:
+                            self.replay_switch_game()
+                        elif event.key in (pygame.K_1, pygame.K_2):
+                            self.replay_switch_game(event.key - pygame.K_1 + 1)
                     elif event.key == pygame.K_SPACE:
                         self.on_space()
                     elif self.state == S_START and pygame.K_1 <= event.key <= pygame.K_4:
@@ -1226,7 +1249,7 @@ class HexGame:
         self.screen.fill(theme.INK_TOP)
         replaying = self.state == S_REPLAY and self.replay is not None
         board = self.replay.board if replaying else self.board
-        win_path = None if replaying else self.win_path
+        win_path = self.replay.win_path if replaying else self.win_path
         last_move = self.replay.last_move if replaying else self.last_move
         now = pygame.time.get_ticks()
         can_hover = self.state == S_PLAY and self.is_human_turn()
@@ -1331,10 +1354,11 @@ class HexGame:
         ]
     def _panel_status(self):
         if self.state == S_REPLAY and self.replay is not None:
+            hint = "← → 步进 / Tab 切局 / Esc 返回" if len(self.replay.available_games) > 1 else "← → 切换 / Esc 返回"
             return (
                 f"复盘 {self.replay.step}/{self.replay.total_moves}\n"
                 f"{self.replay.record_status} / {self.replay.game_no} 局\n"
-                "← → 切换 / Esc 返回"
+                f"{hint}"
             )
         progress = self._ai_progress_text()
         parts = [
