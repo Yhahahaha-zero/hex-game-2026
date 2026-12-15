@@ -116,6 +116,14 @@ class AIWorkerTest(unittest.TestCase):
         self.assertEqual(board.grid, before_grid)
         self.assertEqual(board.history, before_history)
 
+    def test_worker_snapshot_preserves_zobrist_hash(self):
+        board = HexBoard()
+        board.place(5, 5, RED)
+        board.place(6, 4, BLUE)
+        worker = AIWorker(board, RED, 99, ai=StaticAI())
+        self.assertEqual(worker.board.zobrist_hash, board.zobrist_hash)
+        self.assertNotEqual(worker.board.zobrist_hash, 0)
+
     def test_worker_returns_competition_profile_metadata(self):
         worker = AIWorker(HexBoard(), RED, 13, ai=ProfileAI())
         worker.start()

@@ -42,6 +42,8 @@ class AIResult:
 
 
 def _snapshot_board(board):
+    if hasattr(board, "clone"):
+        return board.clone()
     snapshot = HexBoard()
     snapshot.grid = [row[:] for row in board.grid]
     snapshot.history = list(board.history)

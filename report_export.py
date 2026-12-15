@@ -41,7 +41,12 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
         timer,
         path=report_dir / "match.json",
     )
-    moves = [dict(item) for item in engine.history]
+    labels = dict(player_labels or {})
+    moves = []
+    for item in engine.history:
+        row = dict(item)
+        row["side"] = labels.get(row.get("side"), row.get("side"))
+        moves.append(row)
     moves_path = report_dir / "moves.csv"
     _write_csv(moves_path, moves, [
         "game", "no", "color", "side", "cell", "q", "r", "ms", "reason",
@@ -73,16 +78,23 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
         ])
 
     timer_values = timer.snapshot() if timer else {}
+    raw_winner = engine.match_winner()
     summary = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "mode": {"key": int(mode), "name": mode.label},
-        "players": dict(player_labels),
+        "players": labels,
         "state": engine.state,
         "game_no": engine.game_no,
         "move_count": len(moves),
-        "match_score": engine.match_score,
-        "match_winner": engine.match_winner(),
-        "timers_seconds": {COLOR_NAMES[key]: value for key, value in timer_values.items()},
+        "match_score": {
+            labels.get(side, side): score
+            for side, score in engine.match_score.items()
+        },
+        "match_winner": labels.get(raw_winner, raw_winner) if raw_winner else None,
+        "timers_seconds": {
+            COLOR_NAMES[key]: round(float(value), 2)
+            for key, value in timer_values.items()
+        },
         "note": note or "",
     }
     summary_path = report_dir / "summary.json"

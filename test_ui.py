@@ -443,5 +443,62 @@ class UITest(unittest.TestCase):
         self.assertEqual(game.state, hg.S_START)
         self.assertIsNone(game._ponder_thread)
 
+    def test_match_end_preserves_timer_ms_labels_mcts_stats_and_dual_ai_slots(self):
+        import json
+        import hex_game as hg
+        from report_export import export_report_bundle
+
+        game = hg.HexGame()
+        game.start_mode(GameMode.AI_VS_AI)
+        self.assertEqual(game._player_labels(), {"玩家1": "AI1", "玩家2": "AI2"})
+
+        # 模拟两局 AI 观战结束，每局均产生耗时与搜索统计（终手战术清空 last_search_stats 仍可回退导出）
+        sample_stats = (
+            {"move": (5, 5), "visits": 320, "prior": 0.4, "value": 0.62},
+            {"move": (6, 4), "visits": 210, "prior": 0.3, "value": 0.55},
+        )
+        for _ in range(2):
+            game.last_search_stats = sample_stats
+            game._last_nonempty_search_stats = sample_stats
+            for row in range(11):
+                game.apply_move(0, row, reason="ai-step", elapsed_ms=123.4)
+                if row < 10:
+                    game.apply_move(10, row, reason="ai-step", elapsed_ms=98.7)
+            game.last_search_stats = ()
+            game.timer.totals[hg.RED] = 12.5
+            game.timer.totals[hg.BLUE] = 9.8
+            game.advance_match()
+
+        self.assertEqual(game.state, hg.S_MATCH_END)
+        # 终局不得把计时器或候选统计清零
+        snap = game.timer.snapshot()
+        self.assertGreater(snap[hg.RED], 0.0)
+        self.assertGreater(snap[hg.BLUE], 0.0)
+        self.assertTrue(all(m["ms"] > 0.0 for m in game.engine.history))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            def export_to_temp(*args, **kwargs):
+                kwargs["output_dir"] = Path(temp_dir)
+                return export_report_bundle(*args, **kwargs)
+            with patch("hex_game.export_report_bundle", side_effect=export_to_temp):
+                game.export_report()
+            paths = game.last_report_paths
+            self.assertIsNotNone(paths["mcts_csv"])
+            self.assertTrue(paths["mcts_csv"].exists())
+            summary = json.loads(paths["summary_json"].read_text(encoding="utf-8"))
+            self.assertEqual(summary["players"], {"玩家1": "AI1", "玩家2": "AI2"})
+            self.assertIn("AI1", summary["match_score"])
+            self.assertGreater(summary["timers_seconds"]["红"], 0.0)
+            moves_text = paths["moves_csv"].read_text(encoding="utf-8-sig")
+            self.assertIn("AI1", moves_text)
+            self.assertIn("123.4", moves_text)
+
+        # 验证 AI_VS_AI 的双侧独立加载器产生不同种子的独立实例
+        game.set_ai_difficulty("master")
+        ai1, _ = game._make_ai_loader(player_id=1)()
+        ai2, _ = game._make_ai_loader(player_id=2)()
+        self.assertIsNot(ai1, ai2)
+        self.assertNotEqual(ai1.seed, ai2.seed)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

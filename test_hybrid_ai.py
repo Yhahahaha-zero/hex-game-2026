@@ -163,5 +163,21 @@ class HybridAITest(unittest.TestCase):
         self.assertIn(move, ((5, 9), (4, 9), (5, 10), (4, 10), (6, 9)))
         self.assertTrue(board.is_empty(*move))
 
+    def test_hybrid_ai_supports_neural_prior_toggle_and_wall_ladder_defense(self):
+        board = HexBoard()
+        board.place(5, 5, RED)
+        board.place(6, 3, BLUE)
+        board.place(0, 10, RED)
+        board.place(1, 9, BLUE)
+        board.place(0, 9, RED)
+        board.place(1, 8, BLUE)
+        board.place(0, 8, RED)
+        for use_nn in (False, True):
+            ai = HybridAI(time_limit=0.10, seed=31, use_neural_prior=use_nn)
+            move, reason = ai.choose_move(board, BLUE)
+            self.assertTrue(board.is_empty(*move))
+            self.assertIsInstance(reason, str)
+            self.assertIn("neural_prior_used", ai.last_explanation.metadata)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

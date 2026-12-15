@@ -139,6 +139,7 @@ class HexGame:
         self.mode = None
         self.human = None
         self.ai = None
+        self._ais = {1: None, 2: None}
         self.ai_status_message = ""
         self.competition_profile = None
         self.competition_profile_error = ""
@@ -159,6 +160,7 @@ class HexGame:
             self.ai_status_message = "AI 配置异常，已回退基础 AI"
         self.ai_request_id = 0
         self.ai_worker = None
+        self._ais = {1: None, 2: None}
         self._retired_workers = []
         self._ponder_thread = None
         self._ponder_cancel = None
@@ -166,7 +168,9 @@ class HexGame:
         self.ai_difficulty = "competition"
         self.difficulty_buttons = []
         self.last_search_stats = ()
+        self._last_nonempty_search_stats = ()
         self.last_ai_explanation = None
+        self.pending_elapsed_ms = 0.0
         self.mode_buttons = []
         self.overlay_buttons = []
         self.overlay_rect = pygame.Rect(0, 0, 0, 0)
@@ -181,9 +185,13 @@ class HexGame:
         self.reset_match(show_intro=True)
 
     # ---------- 引擎与计时同步 ----------
-    @staticmethod
-    def _player_labels():
-        return {"玩家1": "玩家1", "玩家2": "玩家2"}
+    def _player_labels(self):
+        if self.mode is None:
+            return {"玩家1": "玩家1", "玩家2": "玩家2"}
+        return {
+            "玩家1": self.player_label(1),
+            "玩家2": self.player_label(2),
+        }
 
     @staticmethod
     def _initial_window_size():
@@ -405,15 +413,20 @@ class HexGame:
         self.analysis_panel.show()
         return True
 
-    def _unwrap_ai(self):
-        ai = self.ai
-        return getattr(ai, "base_ai", ai) if ai is not None else None
+    def _unwrap_ai(self, ai=None):
+        target = self.ai if ai is None else ai
+        return getattr(target, "base_ai", target) if target is not None else None
 
     def _reset_ai_tree(self):
-        target = self._unwrap_ai()
-        resetter = getattr(target, "reset_tree", None)
-        if callable(resetter):
-            resetter()
+        seen = set()
+        for candidate in (self.ai, self._ais.get(1), self._ais.get(2)):
+            target = self._unwrap_ai(candidate)
+            if target is None or id(target) in seen:
+                continue
+            seen.add(id(target))
+            resetter = getattr(target, "reset_tree", None)
+            if callable(resetter):
+                resetter()
 
     def _stop_pondering(self, timeout=0.15):
         if self._ponder_cancel is not None:
@@ -466,13 +479,26 @@ class HexGame:
         self._stop_pondering()
         self.ai_difficulty = difficulty
         self.ai = None
+        self._ais = {1: None, 2: None}
         self.sound.play("tick")
         return True
 
-    def _make_ai_loader(self):
+    def _make_ai_loader(self, player_id=1):
         difficulty = self.ai_difficulty
+        seed_offset = 997 * max(0, int(player_id) - 1)
         if difficulty == "competition":
-            return None
+            if seed_offset == 0:
+                return None
+            def _load_competition_slot():
+                from ai.ai_factory import create_competition_ai
+                ai, settings = create_competition_ai()
+                base = getattr(ai, "base_ai", ai)
+                if hasattr(base, "rng") and hasattr(base, "seed") and base.seed is not None:
+                    import random as _rnd
+                    base.seed = int(base.seed) + seed_offset
+                    base.rng = _rnd.Random(base.seed)
+                return ai, settings
+            return _load_competition_slot
         if difficulty == "easy":
             def _load_easy():
                 from hex_ai import BasicAI
@@ -486,8 +512,12 @@ class HexGame:
         if difficulty == "master":
             def _load_master():
                 from ai.hybrid_ai import HybridAI
-                seed = (self.competition_profile or {}).get("random_seed", 20261025)
-                ai = HybridAI(time_limit=0.80, seed=seed, candidate_limit=28)
+                base_seed = (self.competition_profile or {}).get("random_seed", 20261025)
+                ai = HybridAI(
+                    time_limit=0.80,
+                    seed=int(base_seed) + seed_offset,
+                    candidate_limit=28,
+                )
                 ai.name = "HybridAI·大师"
                 profile = dict(self.competition_profile or {})
                 profile["profile_name"] = "master-800ms-ponder"
@@ -542,10 +572,12 @@ class HexGame:
         self.paused = False
         self.pending_move = None
         self.pending_reason = None
+        self.pending_elapsed_ms = 0.0
         self.ai_act_at = 0
         self.ai_request_id += 1
         self.ai_worker = None
         self.last_search_stats = ()
+        self._last_nonempty_search_stats = ()
         self.last_ai_explanation = None
         self._pending_memory_trace = None
         self.overlay_dismissed = False
@@ -581,6 +613,7 @@ class HexGame:
         self.mode = GameMode(mode)
         self.human = self.mode.human_player
         self.ai = None
+        self._ais = {1: None, 2: None}
         self.ai_status_message = ""
         self.panel_message = ""
         self.match_report_dir = None
@@ -698,15 +731,22 @@ class HexGame:
         if self.engine.state != STATE_GAME_OVER:
             return
         self.engine.next_game()
+        if self.engine.state == STATE_MATCH_OVER:
+            # 终局进入总结算时保留第 2 局计时、最后落子与 AI 候选分析，避免报告用时归零或统计缺失
+            self._stop_pondering()
+            self._cancel_ai_worker()
+            self._invalidate_analysis(hide=True)
+            self.timer.stop()
+            self._sync_engine()
+            self.overlay_dismissed = False
+            self.state = S_MATCH_END
+            return
         self._reset_transient_state()
         self._sync_engine()
         self.timer.reset()
-        if self.engine.state == STATE_MATCH_OVER:
-            self.state = S_MATCH_END
-        else:
-            self._start_memory_game()
-            self.timer.start(self.engine.current_color)
-            self.state = S_PLAY
+        self._start_memory_game()
+        self.timer.start(self.engine.current_color)
+        self.state = S_PLAY
 
     # ---------- records and replay ----------
 
@@ -815,9 +855,9 @@ class HexGame:
 
     # ---------- 输入 ----------
     def export_report(self):
-        search_stats = self.last_search_stats
+        search_stats = self.last_search_stats or self._last_nonempty_search_stats
         if self.ai_worker is not None:
-            search_stats = tuple(self.ai_worker.progress.get("candidates", ()))
+            search_stats = tuple(self.ai_worker.progress.get("candidates", ())) or search_stats
         try:
             self.last_report_paths = export_report_bundle(
                 self.engine,
@@ -1013,7 +1053,7 @@ class HexGame:
         self.sound.play("click")
         return True
 
-    def apply_move(self, q, r, reason=None):
+    def apply_move(self, q, r, reason=None, elapsed_ms=None):
         self._stop_pondering()
         if self.engine.state != STATE_PLAYING:
             return False
@@ -1027,9 +1067,18 @@ class HexGame:
                 )
             else:
                 trace = None
+        if elapsed_ms is not None:
+            move_ms = max(0.0, float(elapsed_ms))
+        elif (self.timer.active_color == color
+              and self.timer.active_since is not None):
+            move_ms = max(
+                0.0, (self.timer._clock() - self.timer.active_since) * 1000.0
+            )
+        else:
+            move_ms = 0.0
         timer_snapshot = self.timer.savepoint()
         try:
-            won = self.engine.play_move(q, r, reason=reason)
+            won = self.engine.play_move(q, r, ms=move_ms, reason=reason)
         except IllegalMoveError:
             self._pending_memory_trace = None
             return False
@@ -1078,6 +1127,9 @@ class HexGame:
                 or result.cancelled):
             return
         if result.ai is not None:
+            if self.mode == GameMode.AI_VS_AI:
+                pid = self.player_of(result.color)
+                self._ais[pid] = result.ai
             self.ai = result.ai
         if result.competition_profile:
             self.competition_profile = dict(result.competition_profile)
@@ -1091,7 +1143,10 @@ class HexGame:
             fallback_warning = "模型推理失败，已回退基础 AI"
             warning = f"{warning}; {fallback_warning}" if warning else fallback_warning
         self.competition_profile_warning = warning
-        self.last_search_stats = tuple(result.search_stats or ())
+        stats = tuple(result.search_stats or ())
+        self.last_search_stats = stats
+        if stats:
+            self._last_nonempty_search_stats = stats
         self.last_ai_explanation = result.explanation
         if result.fallback_error:
             print(f"[AI] {result.fallback_error}")
@@ -1103,6 +1158,7 @@ class HexGame:
             return
         self.pending_move = result.move
         self.pending_reason = result.reason
+        self.pending_elapsed_ms = float(result.elapsed_ms or 0.0)
         try:
             self._pending_memory_trace = ai_decision_trace(result)
         except Exception as exc:
@@ -1139,8 +1195,11 @@ class HexGame:
         if self.pending_move is not None:
             if now >= self.ai_act_at:
                 q, r = self.pending_move
-                reason, self.pending_move = self.pending_reason, None
-                self.apply_move(q, r, reason)
+                reason = self.pending_reason
+                elapsed_ms = self.pending_elapsed_ms
+                self.pending_move = None
+                self.pending_elapsed_ms = 0.0
+                self.apply_move(q, r, reason, elapsed_ms=elapsed_ms)
             return
         if self.ai_worker is not None:
             if self.ai_worker.is_alive():
@@ -1150,13 +1209,16 @@ class HexGame:
                 self._consume_ai_result(worker.result)
                 return
         color = self.engine.current_color
+        is_spectate = self.mode == GameMode.AI_VS_AI
+        pid = self.player_of(color) if is_spectate else 1
+        slot_ai = self._ais.get(pid) if is_spectate else self.ai
         self.ai_request_id += 1
         self.ai_worker = AIWorker(
             self.board,
             color,
             self.ai_request_id,
-            ai=self.ai,
-            ai_loader=self._make_ai_loader(),
+            ai=slot_ai,
+            ai_loader=self._make_ai_loader(player_id=pid),
             memory_context=self._memory_context(),
         )
         self.ai_worker.start()

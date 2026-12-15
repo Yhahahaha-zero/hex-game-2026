@@ -2,7 +2,12 @@
 """桥型、双威胁、多威胁防守和最短路径关键点检测。"""
 from collections import Counter
 
-from ai.evaluation import clone_board, score_moves, shortest_path_cells
+from ai.evaluation import (
+    clone_board,
+    score_moves,
+    shortest_path_cells,
+    two_distance_cost,
+)
 from hex_ai import winning_moves
 from hex_board import BLUE, EMPTY, RED
 
@@ -467,3 +472,191 @@ def bridge_extension_cells(board, player):
                 if grid[r + c1r][q + c1q] == EMPTY and grid[r + c2r][q + c2q] == EMPTY:
                     extensions.add((tq, tr))
     return extensions
+
+
+def ladder_tactical_cells(board, player):
+    """检测贴边梯子（1路贴壁快道与2路平行边梯），返回 ``(boost_cells, penalty_cells)``。
+
+    - 1路贴壁快道：对手沿己方边界线连续推进（如红沿 A/K 列、蓝沿 1/11 行）且己方在2路被牵着走时，
+      优先在1路前方直接拦截，惩罚在2路继续无意义贴跟。
+    - 2路平行边梯：攻击方沿距己方边界1格推进、防守方沿边界被动跟爬时，
+      防守方优先提前2-3格在2路布设梯子破坏点（Ladder Breaker），避免机械跟爬到底。
+    """
+    _require_color(player)
+    opponent = _opponent(player)
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    boost = set()
+    penalty = set()
+
+    # ---------- 1. 1 路贴壁快道拦截（红沿 q=0/q=cols-1；蓝沿 r=0/r=rows-1） ----------
+    if player == BLUE and cols >= 2 and rows >= 4:
+        # 红方沿左边 q=0 向上或向下直奔顶/底角，蓝方若在 q=1 贴跟则白送红方快道
+        for r in range(rows):
+            if grid[r][0] != RED:
+                continue
+            # 向上推进（r 递减）
+            if r + 1 < rows and grid[r + 1][0] == RED and r - 1 >= 0 and grid[r - 1][0] == EMPTY:
+                if grid[r][1] == BLUE or grid[r + 1][1] == BLUE:
+                    boost.add((0, r - 1))
+                    if r - 2 >= 0 and grid[r - 2][0] == EMPTY:
+                        boost.add((0, r - 2))
+                    if grid[r - 1][1] == EMPTY:
+                        penalty.add((1, r - 1))
+            # 向下推进（r 递增）
+            if r - 1 >= 0 and grid[r - 1][0] == RED and r + 1 < rows and grid[r + 1][0] == EMPTY:
+                if grid[r][1] == BLUE or grid[r - 1][1] == BLUE:
+                    boost.add((0, r + 1))
+                    if r + 2 < rows and grid[r + 2][0] == EMPTY:
+                        boost.add((0, r + 2))
+                    if grid[r + 1][1] == EMPTY:
+                        penalty.add((1, r + 1))
+        # 红方沿右边 q=cols-1 推进
+        last_c = cols - 1
+        for r in range(rows):
+            if grid[r][last_c] != RED:
+                continue
+            if r + 1 < rows and grid[r + 1][last_c] == RED and r - 1 >= 0 and grid[r - 1][last_c] == EMPTY:
+                if grid[r][last_c - 1] == BLUE or grid[r + 1][last_c - 1] == BLUE:
+                    boost.add((last_c, r - 1))
+                    if r - 2 >= 0 and grid[r - 2][last_c] == EMPTY:
+                        boost.add((last_c, r - 2))
+                    if grid[r - 1][last_c - 1] == EMPTY:
+                        penalty.add((last_c - 1, r - 1))
+            if r - 1 >= 0 and grid[r - 1][last_c] == RED and r + 1 < rows and grid[r + 1][last_c] == EMPTY:
+                if grid[r][last_c - 1] == BLUE or grid[r - 1][last_c - 1] == BLUE:
+                    boost.add((last_c, r + 1))
+                    if r + 2 < rows and grid[r + 2][last_c] == EMPTY:
+                        boost.add((last_c, r + 2))
+                    if grid[r + 1][last_c - 1] == EMPTY:
+                        penalty.add((last_c - 1, r + 1))
+
+    elif player == RED and rows >= 2 and cols >= 4:
+        # 蓝方沿顶边 r=0 或底边 r=rows-1 推进
+        for r_wall, r_inner in ((0, 1), (rows - 1, rows - 2)):
+            for q in range(cols):
+                if grid[r_wall][q] != BLUE:
+                    continue
+                if q + 1 < cols and grid[r_wall][q + 1] == BLUE and q - 1 >= 0 and grid[r_wall][q - 1] == EMPTY:
+                    if grid[r_inner][q] == RED or grid[r_inner][q + 1] == RED:
+                        boost.add((q - 1, r_wall))
+                        if q - 2 >= 0 and grid[r_wall][q - 2] == EMPTY:
+                            boost.add((q - 2, r_wall))
+                        if grid[r_inner][q - 1] == EMPTY:
+                            penalty.add((q - 1, r_inner))
+                if q - 1 >= 0 and grid[r_wall][q - 1] == BLUE and q + 1 < cols and grid[r_wall][q + 1] == EMPTY:
+                    if grid[r_inner][q] == RED or grid[r_inner][q - 1] == RED:
+                        boost.add((q + 1, r_wall))
+                        if q + 2 < cols and grid[r_wall][q + 2] == EMPTY:
+                            boost.add((q + 2, r_wall))
+                        if grid[r_inner][q + 1] == EMPTY:
+                            penalty.add((q + 1, r_inner))
+
+    # ---------- 2. 2 路平行边梯：提前在 2 路布设梯子破坏点（Ladder Breaker） ----------
+    if player == BLUE and rows >= 3 and cols >= 5:
+        # 底边红 2 路 r=rows-2 向右推、蓝在 r=rows-1 跟爬
+        r2, r1 = rows - 2, rows - 1
+        for q in range(1, cols - 2):
+            if (grid[r2][q] == RED and grid[r1][q] == BLUE and grid[r1][q - 1] == BLUE
+                    and grid[r2][q + 1] == EMPTY and grid[r1][q + 1] == EMPTY):
+                # 仅当连续 >=2 格已经形成梯子推挤时才提前跳断
+                if grid[r2][q - 1] == RED:
+                    boost.add((q + 1, r2))
+                    if q + 2 < cols and grid[r2][q + 2] == EMPTY:
+                        boost.add((q + 2, r2))
+                    penalty.add((q + 1, r1))
+        # 顶边红 2 路 r=1 向左推、蓝在 r=0 跟爬
+        for q in range(2, cols - 1):
+            if (grid[1][q] == RED and grid[0][q] == BLUE and grid[0][q + 1] == BLUE
+                    and grid[1][q - 1] == EMPTY and grid[0][q - 1] == EMPTY):
+                if grid[1][q + 1] == RED:
+                    boost.add((q - 1, 1))
+                    if q - 2 >= 0 and grid[1][q - 2] == EMPTY:
+                        boost.add((q - 2, 1))
+                    penalty.add((q - 1, 0))
+
+    elif player == RED and cols >= 3 and rows >= 5:
+        # 右边蓝 2 路 q=cols-2 向下推、红在 q=cols-1 跟爬
+        c2, c1 = cols - 2, cols - 1
+        for r in range(1, rows - 2):
+            if (grid[r][c2] == BLUE and grid[r][c1] == RED and grid[r - 1][c1] == RED
+                    and grid[r + 1][c2] == EMPTY and grid[r + 1][c1] == EMPTY):
+                if grid[r - 1][c2] == BLUE:
+                    boost.add((c2, r + 1))
+                    if r + 2 < rows and grid[r + 2][c2] == EMPTY:
+                        boost.add((c2, r + 2))
+                    penalty.add((c1, r + 1))
+        # 左边蓝 2 路 q=1 向上推、红在 q=0 跟爬
+        for r in range(2, rows - 1):
+            if (grid[r][1] == BLUE and grid[r][0] == RED and grid[r + 1][0] == RED
+                    and grid[r - 1][1] == EMPTY and grid[r - 1][0] == EMPTY):
+                if grid[r + 1][1] == BLUE:
+                    boost.add((1, r - 1))
+                    if r - 2 >= 0 and grid[r - 2][1] == EMPTY:
+                        boost.add((1, r - 2))
+                    penalty.add((0, r - 1))
+
+    penalty -= boost
+    return boost, penalty
+
+
+def critical_cut_cells(board, player, candidates=None, limit=8):
+    """基于 Two-Distance 识别“一旦让对手先占就会导致己方彻底断路或距离暴涨”的关键救命点。
+
+    只读原棋盘，在轻量副本上试下前 ``limit`` 个候选格，耗时控制在 ~1-2 ms 内。
+    返回 ``dict[(q, r), float]``，值为危急加分权重。
+    """
+    _require_color(player)
+    opponent = _opponent(player)
+    base_own = two_distance_cost(board, player)
+    base_opp = two_distance_cost(board, opponent)
+    if base_own == float("inf") or base_own == 0 or base_opp == 0:
+        return {}
+
+    if candidates is None:
+        own_path = set(shortest_path_cells(board, player))
+        opp_path = set(shortest_path_cells(board, opponent))
+        pool = list(own_path & opp_path) + [
+            c for c in own_path if c not in opp_path
+        ] + [c for c in opp_path if c not in own_path]
+    else:
+        pool = list(candidates)
+
+    seen = set()
+    probe = []
+    for cell in pool:
+        if cell in seen or not board.is_empty(*cell):
+            continue
+        seen.add(cell)
+        probe.append(cell)
+        if len(probe) >= limit:
+            break
+
+    if not probe:
+        return {}
+
+    trial = clone_board(board)
+    grid = trial.grid
+    alerts = {}
+    for q, r in probe:
+        # 若对手抢占此格，观察己方 Two-Distance 是否断路或暴增
+        grid[r][q] = opponent
+        after_own = two_distance_cost(trial, player)
+        after_opp = two_distance_cost(trial, opponent)
+        grid[r][q] = EMPTY
+
+        urgency = 0.0
+        if after_own == float("inf"):
+            urgency += 6.0
+        elif after_own - base_own >= 3:
+            urgency += 1.2 * (after_own - base_own)
+
+        if base_opp < float("inf") and base_opp - after_opp >= 3:
+            urgency += 0.9 * (base_opp - after_opp)
+        if after_opp <= 2 and base_opp > 2:
+            urgency += 3.0
+
+        if urgency > 0.0:
+            alerts[(q, r)] = round(urgency, 3)
+    return alerts

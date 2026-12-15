@@ -6,12 +6,12 @@ from ai.tactics import (BRIDGE_WEIGHT, DOUBLE_BRIDGE_WEIGHT,
                         MUSTPLAY_WEIGHT, block_multiple_threats,
                         boundary_bridge_bonus, bridge_extension_cells,
                         bridge_mustplay_cells, bridge_score_map,
-                        creates_double_threat, dead_cells,
+                        creates_double_threat, critical_cut_cells, dead_cells,
                         double_bridge_cells, edge3_bridge_mustplay_cells,
                         edge_bridge_mustplay_cells,
                         find_bridge_states, find_bridges,
                         find_double_threat_moves, hex_distance,
-                        is_dead_cell, key_path_cells,
+                        is_dead_cell, key_path_cells, ladder_tactical_cells,
                         opponent_double_threat_replies, opponent_threats,
                         shortest_path_key_cells, shortest_path_key_weights)
 from hex_ai import winning_moves
@@ -189,6 +189,38 @@ class TacticsTest(unittest.TestCase):
         blue_right.place(8, 6, BLUE)
         blue_right.place(9, 6, RED)
         self.assertEqual(edge3_bridge_mustplay_cells(blue_right, BLUE), {(9, 5)})
+
+    def test_ladder_tactical_cells_blocks_first_line_and_breaks_second_line(self):
+        # 1 路贴壁快道：红沿 A 列 (0, 10)->(0, 9) 向上推进，蓝在 (1, 9) 跟爬
+        wall = HexBoard()
+        wall.place(0, 10, RED)
+        wall.place(0, 9, RED)
+        wall.place(1, 9, BLUE)
+        boost, penalty = ladder_tactical_cells(wall, BLUE)
+        self.assertIn((0, 8), boost)
+        self.assertIn((1, 8), penalty)
+
+        # 2 路平行边梯：红沿底边 2 路 (2, 9)->(3, 9) 向右推，蓝在底边 (2, 10)->(3, 10) 跟爬
+        edge2 = HexBoard()
+        edge2.place(2, 9, RED)
+        edge2.place(3, 9, RED)
+        edge2.place(2, 10, BLUE)
+        edge2.place(3, 10, BLUE)
+        boost2, penalty2 = ladder_tactical_cells(edge2, BLUE)
+        self.assertIn((4, 9), boost2)
+        self.assertIn((4, 10), penalty2)
+
+    def test_critical_cut_cells_detects_two_distance_collapse(self):
+        # 蓝方筑横墙仅在 (5, 5) 留缺口，若蓝再占 (5, 5) 则红方全局断路
+        board = HexBoard()
+        for q in range(11):
+            if q != 5:
+                board.place(q, 5, BLUE)
+        before = [row[:] for row in board.grid]
+        alerts = critical_cut_cells(board, RED, candidates=[(5, 5), (4, 4)], limit=4)
+        self.assertIn((5, 5), alerts)
+        self.assertGreaterEqual(alerts[(5, 5)], 6.0)
+        self.assertEqual(board.grid, before)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,11 @@ from ai.evaluation import (clone_board, connection_cost, evaluate_position,
 from ai.explanation import AIExplanation
 from ai.tactics import (BRIDGE_PATTERNS, block_multiple_threats,
                         boundary_bridge_bonus, bridge_extension_cells,
-                        bridge_mustplay_cells, bridge_score_map, dead_cells,
+                        bridge_mustplay_cells, bridge_score_map,
+                        critical_cut_cells, dead_cells,
                         edge3_bridge_mustplay_cells,
                         edge_bridge_mustplay_cells, find_double_threat_moves,
+                        ladder_tactical_cells,
                         opponent_double_threat_replies, opponent_threats,
                         shortest_path_key_weights)
 from hex_ai import winning_moves
@@ -33,6 +35,67 @@ PW_COEFF = 2.2
 _BLUE_RESPONSES_TO_CENTER = frozenset({
     (4, 6), (6, 4), (5, 4), (5, 6), (4, 5), (6, 5), (3, 7), (7, 3),
 })
+
+_NEURAL_PRIOR_LOCK = threading.Lock()
+_NEURAL_PRIOR_CACHE = {"loaded": False, "model": None}
+
+
+def _get_neural_prior_model():
+    """进程级懒加载已验证的 HexNetV5，用于根节点策略先验；无 PyTorch 或权重异常时静默回退。"""
+    if _NEURAL_PRIOR_CACHE["loaded"]:
+        return _NEURAL_PRIOR_CACHE["model"]
+    with _NEURAL_PRIOR_LOCK:
+        if _NEURAL_PRIOR_CACHE["loaded"]:
+            return _NEURAL_PRIOR_CACHE["model"]
+        model = None
+        try:
+            import torch
+            from ai.model_v5 import HexNetV5
+            from ai.neural_ai import resolve_model_path
+
+            model_path, _ = resolve_model_path()
+            if model_path.is_file():
+                ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+                state_dict = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+                net = HexNetV5()
+                net.load_state_dict(state_dict)
+                net.eval()
+                # 预热首帧 Conv2d 内核初始化，避免首步 choose_move() 出现冷启动抖动
+                with torch.no_grad():
+                    net(torch.zeros((1, 3, ROWS, COLS), dtype=torch.float32))
+                model = net
+        except Exception:
+            model = None
+        _NEURAL_PRIOR_CACHE["model"] = model
+        _NEURAL_PRIOR_CACHE["loaded"] = True
+        return model
+
+
+def _predict_neural_root_policy(board, player):
+    """在根节点执行单次 HexNetV5 推理（~1.5ms），返回 ``dict[(q, r), float]`` 合法落子概率。"""
+    model = _get_neural_prior_model()
+    if model is None:
+        return {}
+    try:
+        import torch
+        from ai.encode import encode_board
+        from ai.model_v5 import get_legal_mask
+
+        state = encode_board(board, player).unsqueeze(0)
+        mask = get_legal_mask(board, "cpu")
+        if not bool(mask.any()):
+            return {}
+        with torch.no_grad():
+            logits, _ = model(state)
+            masked = logits[0].masked_fill(~mask, -1e9)
+            probs = torch.softmax(masked, dim=0).tolist()
+        return {
+            (idx % COLS, idx // COLS): probs[idx]
+            for idx in range(TOTAL)
+            if mask[idx]
+        }
+    except Exception:
+        return {}
 
 
 def _build_flat_tables():
@@ -197,10 +260,11 @@ def evaluate(board, player):
     return (opponent_distance - my_distance) * 10.0 + norm * 30.0
 
 
-def _ranked_candidates(board, player, limit=26, dead=None):
-    """融合 Two-Distance 势能、最短路径、石桥/2路/3路边桥与开局中腹修正生成候选排序。"""
+def _ranked_candidates(board, player, limit=26, dead=None, neural_probs=None):
+    """融合 Two-Distance 势能、最短路径、桥接/3路/梯子战术、断路预警与可选神经先验生成候选排序。"""
     opponent = BLUE if player == RED else RED
     dead_set = dead_cells(board) if dead is None else dead
+    neural_probs = neural_probs or {}
     move_count = len(board.history)
 
     my_pot = two_distance_potentials(board, player)
@@ -221,9 +285,18 @@ def _ranked_candidates(board, player, limit=26, dead=None):
         | edge_bridge_mustplay_cells(board, opponent)
     )
     my_edge3 = edge3_bridge_mustplay_cells(board, player)
+    ladder_boost, ladder_penalty = ladder_tactical_cells(board, player)
     candidates.update(my_mustplay)
     candidates.update(opp_mustplay)
     candidates.update(my_edge3)
+    candidates.update(ladder_boost)
+
+    if neural_probs:
+        top_neural = sorted(
+            neural_probs.items(), key=lambda item: item[1], reverse=True
+        )[:10]
+        for cell, _ in top_neural:
+            candidates.add(cell)
 
     # 早盘纳入蓝方经典中心反击集合
     is_blue_reply_center = (
@@ -278,17 +351,23 @@ def _ranked_candidates(board, player, limit=26, dead=None):
             s += 4.2
         if move in opp_mustplay:
             s += 2.2
+        if move in ladder_boost:
+            s += 6.0
+        elif move in ladder_penalty and move not in my_mustplay:
+            s -= 5.5
         if move in my_ext:
             s += 1.5
         s += boundary_bridge_bonus(board, q, r, player) * 1.4
         s += key_weights.get(move, 0) * 1.6
         s += _local_score(board, q, r, player) * 0.7
         s += _center_score(q, r) * (0.95 if early_game else 0.30)
+        if neural_probs:
+            s += neural_probs.get(move, 0.0) * 14.0
 
         # 早盘修正：压低无邻子支撑的边角漂移点（避免开局第 2–4 手下 1K / 10C），奖励中腹短对角线
         if early_game:
             on_rim = q in (0, COLS - 1) or r in (0, ROWS - 1)
-            if on_rim and move not in my_mustplay:
+            if on_rim and move not in my_mustplay and move not in ladder_boost:
                 s -= 6.0
             elif (q in (1, COLS - 2) or r in (1, ROWS - 2)) and move not in my_mustplay:
                 s -= 2.0
@@ -302,10 +381,16 @@ def _ranked_candidates(board, player, limit=26, dead=None):
     prelim.sort(key=lambda item: (-item[0], item[1][0], item[1][1]))
     top_for_dist = [move for _, move in prelim[:max(limit, 24)]]
     distance_scores = score_moves(board, player, top_for_dist)
+    cut_alerts = (
+        critical_cut_cells(board, player, top_for_dist[:10], limit=8)
+        if move_count >= 8 else {}
+    )
 
     scored = []
     for base, move in prelim:
         total = base + distance_scores.get(move, 0.0) * 0.85
+        if move in cut_alerts:
+            total += cut_alerts[move] * 1.4
         scored.append((total, move))
     scored.sort(key=lambda item: (-item[0], item[1][0], item[1][1]))
     return scored[:limit]
@@ -536,20 +621,31 @@ def _widen_node(node):
     return child
 
 
-def _seed_root_node(root, root_flat, ranked_candidates, danger_map=None):
-    """在新建或复用的根节点上补充并校准启发式先验。"""
+def _seed_root_node(root, root_flat, ranked_candidates, danger_map=None,
+                    neural_probs=None):
+    """在新建或复用的根节点上补充并校准启发式 + 神经网络混合先验。"""
     danger_map = danger_map or {}
+    neural_probs = neural_probs or {}
     next_player = BLUE if root.to_move == RED else RED
     if ranked_candidates:
         scores = [score for score, _ in ranked_candidates]
         s_min, s_max = min(scores), max(scores)
         span = max(1e-6, s_max - s_min)
+        max_np = max((neural_probs.get(m, 0.0) for _, m in ranked_candidates), default=0.0)
         for score, (q, r) in ranked_candidates:
             idx = r * COLS + q
             if root_flat[idx] != EMPTY:
                 continue
             norm = (score - s_min) / span if s_max > s_min else 0.5
-            prior_prob = 0.05 if (q, r) in danger_map else (0.35 + 0.37 * norm)
+            if (q, r) in danger_map:
+                prior_prob = 0.05
+            else:
+                heur_p = 0.35 + 0.37 * norm
+                if max_np > 1e-6:
+                    nn_norm = neural_probs.get((q, r), 0.0) / max_np
+                    prior_prob = 0.72 * heur_p + 0.28 * (0.35 + 0.42 * nn_norm)
+                else:
+                    prior_prob = heur_p
             existing = root.children.get(idx)
             if existing is None:
                 root.children[idx] = _RAVENode(
@@ -749,10 +845,15 @@ class HybridAI:
     name = "HybridAI"
     time_limit_ms = 200
 
-    def __init__(self, time_limit=0.20, seed=None, candidate_limit=26):
+    def __init__(self, time_limit=0.20, seed=None, candidate_limit=26,
+                 use_neural_prior=True):
         self.time_limit = max(0.08, float(time_limit))
         self.time_limit_ms = int(self.time_limit * 1000)
         self.candidate_limit = max(20, int(candidate_limit))
+        self.seed = seed
+        self.use_neural_prior = bool(use_neural_prior)
+        if self.use_neural_prior:
+            _get_neural_prior_model()
         self.rng = random.Random(seed)
         self._cancel_event = None
         self.last_explanation = None
@@ -830,14 +931,21 @@ class HybridAI:
         started = time.perf_counter()
         deadline = started + max(0.05, float(max_seconds))
         dead = dead_cells(board)
-        ranked = _ranked_candidates(board, player_to_move, self.candidate_limit, dead=dead)
+        neural_probs = (
+            _predict_neural_root_policy(board, player_to_move)
+            if self.use_neural_prior else {}
+        )
+        ranked = _ranked_candidates(
+            board, player_to_move, self.candidate_limit,
+            dead=dead, neural_probs=neural_probs,
+        )
         if not ranked:
             return 0
 
         root_flat, base_empties, base_pos, red_cnt, blue_cnt, last_idx = _board_state_tuple(board)
         reused, _ = self._try_reuse_subtree(board, player_to_move)
         root = reused if reused is not None else _RAVENode(player_to_move)
-        _seed_root_node(root, root_flat, ranked)
+        _seed_root_node(root, root_flat, ranked, neural_probs=neural_probs)
 
         # 使用独立 RNG 避免与主线程/其他测试竞争
         ponder_rng = random.Random(self.rng.getrandbits(32))
@@ -969,7 +1077,14 @@ class HybridAI:
                 return move, tactic
 
         dead = dead_cells(board)
-        ranked = _ranked_candidates(board, player, self.candidate_limit, dead=dead)
+        neural_probs = (
+            _predict_neural_root_policy(board, player)
+            if self.use_neural_prior else {}
+        )
+        ranked = _ranked_candidates(
+            board, player, self.candidate_limit,
+            dead=dead, neural_probs=neural_probs,
+        )
         candidates = [move for _, move in ranked]
         if not candidates:
             move = sorted(legal)[0]
@@ -1011,7 +1126,10 @@ class HybridAI:
         root_flat, base_empties, base_pos, red_cnt, blue_cnt, last_idx = _board_state_tuple(board)
         reused_root, reused_visits = self._try_reuse_subtree(board, player)
         root = reused_root if reused_root is not None else _RAVENode(player)
-        _seed_root_node(root, root_flat, search_ranked, danger_map=danger_map)
+        _seed_root_node(
+            root, root_flat, search_ranked,
+            danger_map=danger_map, neural_probs=neural_probs,
+        )
 
         remaining_deadline = max(time.perf_counter() + 0.01, deadline)
         new_iters = _run_rave_simulations(
@@ -1047,6 +1165,7 @@ class HybridAI:
                     "proven_win": proven,
                     "danger_found": danger_found,
                     "dead_pruned": len(dead),
+                    "neural_prior_used": bool(neural_probs),
                 },
             )
             return move, reason
