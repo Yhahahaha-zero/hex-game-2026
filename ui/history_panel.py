@@ -28,17 +28,17 @@ class HistoryPanel:
 
         left_x = BOARD_W + 16
         right_x = BOARD_W + 186
-        btn_w, btn_h = 158, 42
+        btn_w, btn_h = 158, 40
+        full_w = PANEL_W - 32
         self.undo_button = pygame.Rect(left_x, 96, btn_w, btn_h)
         self.save_button = pygame.Rect(right_x, 96, btn_w, btn_h)
-        self.export_button = pygame.Rect(left_x, 146, btn_w, btn_h)
-        self.replay_button = pygame.Rect(right_x, 146, btn_w, btn_h)
-        self.analysis_button = pygame.Rect(left_x, 196, btn_w, btn_h)
-        self.vision_button = pygame.Rect(right_x, 196, btn_w, btn_h)
+        self.export_button = pygame.Rect(left_x, 144, btn_w, btn_h)
+        self.replay_button = pygame.Rect(right_x, 144, btn_w, btn_h)
+        self.analysis_button = pygame.Rect(left_x, 192, full_w, 44)
 
-        self.history_card = pygame.Rect(BOARD_W + 16, 250, PANEL_W - 32, 216)
-        self.ai_card = pygame.Rect(BOARD_W + 16, 478, PANEL_W - 32, 164)
-        self.status_card = pygame.Rect(BOARD_W + 16, 654, PANEL_W - 32, 92)
+        self.history_card = pygame.Rect(BOARD_W + 16, 248, full_w, 222)
+        self.ai_card = pygame.Rect(BOARD_W + 16, 480, full_w, 162)
+        self.status_card = pygame.Rect(BOARD_W + 16, 654, full_w, 92)
 
         self._scroll_offset = 0
         self._last_move_count = 0
@@ -64,7 +64,7 @@ class HistoryPanel:
              replay_enabled=True, replay_mode=False, search_stats=None,
              ai_explanation=None, undo_enabled=False,
              analysis_active=False, analysis_available=True,
-             vision_available=True, active_color=None, mouse_pos=None):
+             active_color=None, mouse_pos=None):
         pygame.draw.rect(screen, PANEL_BG, (BOARD_W, 0, PANEL_W, WINDOW_H))
         pygame.draw.line(screen, PANEL_LINE, (BOARD_W, 0), (BOARD_W, WINDOW_H), 2)
 
@@ -73,7 +73,7 @@ class HistoryPanel:
         # 卡片 1：双计时器（y = 14..84）
         self._draw_timers(screen, timers or {}, active_color=active_color)
 
-        # 卡片 2：2x3 操作工具栏（y = 96..238）
+        # 卡片 2：2x2 主操作 + 全宽 AI 棋局分析主按钮（y = 96..236）
         self._draw_buttons(
             screen,
             replay_enabled,
@@ -81,14 +81,13 @@ class HistoryPanel:
             undo_enabled=undo_enabled,
             analysis_active=analysis_active,
             analysis_available=analysis_available,
-            vision_available=vision_available,
             mouse=hover_pos,
         )
 
-        # 卡片 3：落子记录（y = 250..466）
+        # 卡片 3：落子记录（y = 248..470，展示 8 行）
         self._draw_history_card(screen, moves, game_no)
 
-        # 卡片 4：AI 决策分析 / MCTS 候选条形图（y = 478..642）
+        # 卡片 4：AI 决策分析 / MCTS 候选条形图（y = 480..642）
         self._draw_ai_card(screen, ai_explanation, search_stats)
 
         # 卡片 5：引擎与系统状态（y = 654..746）
@@ -145,23 +144,13 @@ class HistoryPanel:
 
     def _draw_buttons(self, screen, replay_enabled, replay_mode,
                       undo_enabled=False, analysis_active=False,
-                      analysis_available=True, vision_available=True,
-                      mouse=(-1, -1)):
-        analysis_label = (
-            "分析中…" if analysis_active
-            else ("AI 分析" if analysis_available else "AI 未启用")
-        )
-        analysis_enabled = not replay_mode and analysis_available
-        vision_label = "视觉导入" if vision_available else "视觉不可用"
-        vision_enabled = not replay_mode and vision_available
+                      analysis_available=True, mouse=(-1, -1)):
         buttons = (
             (self.undo_button, "悔棋", undo_enabled, False),
             (self.save_button, "保存记录", True, False),
             (self.export_button, "导出报告", True, False),
             (self.replay_button, "退出复盘" if replay_mode else "复盘",
              replay_enabled, replay_mode),
-            (self.analysis_button, analysis_label, analysis_enabled, analysis_active),
-            (self.vision_button, vision_label, vision_enabled, False),
         )
         for rect, label, enabled, active in buttons:
             hovered = enabled and rect.collidepoint(mouse)
@@ -188,6 +177,40 @@ class HistoryPanel:
                 surface = self.body_font.render(label, True, text_color)
                 screen.blit(surface, surface.get_rect(center=rect.center))
 
+        # 全宽主行动按钮：AI 棋局分析（F6）
+        rect = self.analysis_button
+        analysis_enabled = not replay_mode and analysis_available
+        hovered = analysis_enabled and rect.collidepoint(mouse)
+        if analysis_active:
+            label = "大模型正在分析当前棋局…"
+            fill = theme.GOLD_SOFT
+            border = theme.GOLD_DEEP
+            text_color = theme.GOLD_DEEP
+        elif not analysis_enabled:
+            label = "AI 棋局分析（复盘中不可用）" if replay_mode else "AI 棋局分析未启用"
+            fill = (232, 224, 211)
+            border = (218, 206, 189)
+            text_color = theme.FAINT_CLR
+        elif hovered:
+            label = "AI 棋局分析  ·  F6"
+            fill = theme.GOLD
+            border = theme.GOLD_DEEP
+            text_color = theme.WHITE
+        else:
+            label = "AI 棋局分析  ·  F6"
+            fill = theme.GOLD_SOFT
+            border = theme.GOLD_DEEP
+            text_color = theme.TEXT_CLR
+
+        theme.rrect(screen, rect, fill, 10)
+        pygame.draw.rect(screen, border, rect, 1 if not hovered else 2, border_radius=10)
+        if analysis_enabled and not analysis_active:
+            dot_color = theme.WHITE if hovered else theme.GOLD_DEEP
+            pygame.draw.circle(screen, dot_color, (rect.x + 22, rect.centery), 4)
+        if self.body_font is not None:
+            surface = self.body_font.render(label, True, text_color)
+            screen.blit(surface, surface.get_rect(center=rect.center))
+
     def _draw_history_card(self, screen, moves, game_no):
         rect = self.history_card
         self._draw_card_frame(screen, rect)
@@ -197,22 +220,22 @@ class HistoryPanel:
             self._scroll_offset = 0
             self._last_move_count = total
 
-        visible = 7
+        visible = 8
         max_offset = max(0, total - visible)
         self._scroll_offset = max(0, min(self._scroll_offset, max_offset))
 
         # 卡片标题栏
         pygame.draw.rect(
-            screen, theme.GOLD, (rect.x + 12, rect.y + 12, 4, 16), border_radius=2
+            screen, theme.GOLD, (rect.x + 12, rect.y + 11, 4, 15), border_radius=2
         )
-        self._text(screen, "落子记录", (rect.x + 22, rect.y + 10),
+        self._text(screen, "落子记录", (rect.x + 22, rect.y + 9),
                    self.body_font, theme.TEXT_CLR)
         badge = f"第 {game_no} 局 · 共 {total} 手"
         if self.small_font:
             surf = self.small_font.render(badge, True, theme.DIM_CLR)
-            screen.blit(surf, surf.get_rect(topright=(rect.right - 12, rect.y + 11)))
+            screen.blit(surf, surf.get_rect(topright=(rect.right - 12, rect.y + 10)))
 
-        header_y = rect.y + 34
+        header_y = rect.y + 32
         pygame.draw.line(
             screen, PANEL_LINE, (rect.x + 10, header_y), (rect.right - 10, header_y), 1
         )
@@ -221,7 +244,7 @@ class HistoryPanel:
             self._text(
                 screen,
                 "尚无落子，请红方先行",
-                (rect.x + 16, rect.y + 52),
+                (rect.x + 16, rect.y + 48),
                 self.body_font,
                 theme.DIM_CLR,
             )
@@ -231,10 +254,10 @@ class HistoryPanel:
         start = max(0, end - visible)
         rows = moves_list[start:end]
 
-        row_y = rect.y + 42
+        row_y = rect.y + 38
         for index, move in enumerate(rows):
             is_latest = (start + index == total - 1)
-            row_rect = pygame.Rect(rect.x + 8, row_y, rect.w - 16, 23)
+            row_rect = pygame.Rect(rect.x + 8, row_y, rect.w - 16, 21)
             if is_latest:
                 theme.rrect(screen, row_rect, theme.GOLD_SOFT, 6)
             elif index % 2 == 0:
@@ -247,14 +270,14 @@ class HistoryPanel:
             reason = self._fit_text(
                 str(move.get("reason", "")), self.body_font, rect.w - 134
             )
-            self._text(screen, move_no, (rect.x + 14, row_y + 2),
+            self._text(screen, move_no, (rect.x + 14, row_y + 1),
                        self.body_font, theme.DIM_CLR)
-            pygame.draw.circle(screen, accent, (rect.x + 48, row_y + 11), 5)
-            self._text(screen, cell, (rect.x + 62, row_y + 2),
+            pygame.draw.circle(screen, accent, (rect.x + 48, row_y + 10), 5)
+            self._text(screen, cell, (rect.x + 62, row_y + 1),
                        self.body_font, theme.TEXT_CLR)
-            self._text(screen, reason, (rect.x + 108, row_y + 2),
+            self._text(screen, reason, (rect.x + 108, row_y + 1),
                        self.body_font, theme.TEXT_CLR if is_latest else theme.DIM_CLR)
-            row_y += 24
+            row_y += 22
 
         if max_offset > 0:
             hint = f"{start + 1}-{end}/{total}"

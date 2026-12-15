@@ -112,8 +112,12 @@ class OverlayRenderer:
             accent = theme.GOLD_DEEP
         else:
             owner = self.game.player_label(self.game.player_of(color))
-            state_text = "行棋" if self.game.is_human_turn() else "AI 思考中"
-            text = f"{CNAMES[color]} · {owner} {state_text}"
+            if self.game.is_human_turn():
+                text = f"{CNAMES[color]} · {owner} 行棋"
+            elif "AI" in owner:
+                text = f"{CNAMES[color]} · {owner} 思考中"
+            else:
+                text = f"{CNAMES[color]} · {owner} AI 思考中"
             accent = self.game.renderer.main_color(color)
 
         font = self.game.font_xs

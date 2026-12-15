@@ -218,39 +218,6 @@ class VisionTest(unittest.TestCase):
         self.assertEqual(session.board.grid, grid_before)
 
 
-    def test_hex_game_import_is_read_only_and_saves_snapshot(self):
-        from unittest.mock import patch
-        import hex_game as hg
-        from game_mode import GameMode
-        import vision.import_session as import_session_module
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            _, path = self.render_board(temp_dir)
-            game = hg.HexGame()
-            game.start_mode(GameMode.HUMAN_VS_HUMAN)
-            game.apply_move(5, 5)
-            before_grid = [row[:] for row in game.board.grid]
-            before_history = list(game.board.history)
-
-            self.assertTrue(game.start_vision_import(path))
-            worker = game.vision_worker
-            self.assertIsNotNone(worker)
-            self.assertTrue(worker.join(5.0))
-            self.assertTrue(game.update_vision_import())
-            self.assertEqual(game.vision_status, "complete")
-            self.assertTrue(game.vision_panel.visible)
-            self.assertEqual(game.board.grid, before_grid)
-            self.assertEqual(game.board.history, before_history)
-            game.draw()
-            with patch.object(
-                import_session_module, "DEFAULT_OUTPUT_DIR", Path(temp_dir) / "snapshots"
-            ):
-                self.assertTrue(game.save_vision_snapshot())
-            saved = list((Path(temp_dir) / "snapshots").glob("*.json"))
-            self.assertEqual(len(saved), 1)
-            self.assertFalse(game.vision_panel.visible)
-            self.assertIn("视觉快照已保存", game.panel_message)
-
 
     def test_cli_writes_read_only_snapshot(self):
         from tools.check_vision import main
@@ -489,39 +456,6 @@ class VisionTest(unittest.TestCase):
         self.assertTrue(document["valid"])
         self.assertEqual(session.board.grid, grid_before)
 
-
-    def test_hex_game_import_is_read_only_and_saves_snapshot(self):
-        from unittest.mock import patch
-        import hex_game as hg
-        from game_mode import GameMode
-        import vision.import_session as import_session_module
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            _, path = self.render_board(temp_dir)
-            game = hg.HexGame()
-            game.start_mode(GameMode.HUMAN_VS_HUMAN)
-            game.apply_move(5, 5)
-            before_grid = [row[:] for row in game.board.grid]
-            before_history = list(game.board.history)
-
-            self.assertTrue(game.start_vision_import(path))
-            worker = game.vision_worker
-            self.assertIsNotNone(worker)
-            self.assertTrue(worker.join(5.0))
-            self.assertTrue(game.update_vision_import())
-            self.assertEqual(game.vision_status, "complete")
-            self.assertTrue(game.vision_panel.visible)
-            self.assertEqual(game.board.grid, before_grid)
-            self.assertEqual(game.board.history, before_history)
-            game.draw()
-            with patch.object(
-                import_session_module, "DEFAULT_OUTPUT_DIR", Path(temp_dir) / "snapshots"
-            ):
-                self.assertTrue(game.save_vision_snapshot())
-            saved = list((Path(temp_dir) / "snapshots").glob("*.json"))
-            self.assertEqual(len(saved), 1)
-            self.assertFalse(game.vision_panel.visible)
-            self.assertIn("视觉快照已保存", game.panel_message)
 
 
     def test_cli_writes_read_only_snapshot(self):

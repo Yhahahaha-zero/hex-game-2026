@@ -300,20 +300,16 @@ class UITest(unittest.TestCase):
         game.on_click(game.analysis_panel.close_button.center)
         self.assertFalse(game.analysis_panel.visible)
 
-    def test_vision_button_layout_and_error_panel(self):
+    def test_analysis_button_is_full_width_and_vision_removed(self):
         import hex_game as hg
 
         game = hg.HexGame()
-        analysis = game.history_panel.analysis_button
-        vision = game.history_panel.vision_button
-        self.assertEqual(analysis.y, vision.y)
-        self.assertLess(analysis.right, vision.left)
-        game.vision_panel.show(status="error", error="测试视觉错误")
-        game.draw()
-        self.assertTrue(game.vision_panel.visible)
-        self.assertGreater(game.vision_panel.panel_rect.width, 0)
-        game.on_click(game.vision_panel.close_button.center)
-        self.assertFalse(game.vision_panel.visible)
+        panel = game.history_panel
+        self.assertFalse(hasattr(panel, "vision_button"))
+        self.assertFalse(hasattr(game, "vision_panel"))
+        self.assertEqual(panel.analysis_button.left, panel.undo_button.left)
+        self.assertEqual(panel.analysis_button.right, panel.save_button.right)
+        self.assertGreater(panel.analysis_button.width, panel.undo_button.width)
 
     def test_replay_win_path_and_game_switch(self):
         import hex_game as hg
