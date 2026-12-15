@@ -7,7 +7,8 @@ from ai.tactics import (BRIDGE_WEIGHT, DOUBLE_BRIDGE_WEIGHT,
                         boundary_bridge_bonus, bridge_extension_cells,
                         bridge_mustplay_cells, bridge_score_map,
                         creates_double_threat, dead_cells,
-                        double_bridge_cells, edge_bridge_mustplay_cells,
+                        double_bridge_cells, edge3_bridge_mustplay_cells,
+                        edge_bridge_mustplay_cells,
                         find_bridge_states, find_bridges,
                         find_double_threat_moves, hex_distance,
                         is_dead_cell, key_path_cells,
@@ -163,6 +164,31 @@ class TacticsTest(unittest.TestCase):
             extensions,
             {(6, 3), (7, 4), (6, 6), (4, 7), (3, 6), (4, 4)},
         )
+
+    def test_edge3_bridge_mustplay_cells_red_and_blue(self):
+        # 红方顶边 3 路 (4, 2)，蓝方侵入左翼 (4, 1) -> 保边反击点 (5, 1)
+        red_top = HexBoard()
+        red_top.place(4, 2, RED)
+        red_top.place(4, 1, BLUE)
+        self.assertEqual(edge3_bridge_mustplay_cells(red_top, RED), {(5, 1)})
+
+        # 红方底边 3 路 (6, 8)，蓝方侵入右翼 (6, 9) -> 保边反击点 (5, 9)
+        red_bot = HexBoard()
+        red_bot.place(6, 8, RED)
+        red_bot.place(6, 9, BLUE)
+        self.assertEqual(edge3_bridge_mustplay_cells(red_bot, RED), {(5, 9)})
+
+        # 蓝方左边 3 路 (2, 4)，红方侵入上翼 (1, 4) -> 保边反击点 (1, 5)
+        blue_left = HexBoard()
+        blue_left.place(2, 4, BLUE)
+        blue_left.place(1, 4, RED)
+        self.assertEqual(edge3_bridge_mustplay_cells(blue_left, BLUE), {(1, 5)})
+
+        # 蓝方右边 3 路 (8, 6)，红方侵入下翼 (9, 6) -> 保边反击点 (9, 5)
+        blue_right = HexBoard()
+        blue_right.place(8, 6, BLUE)
+        blue_right.place(9, 6, RED)
+        self.assertEqual(edge3_bridge_mustplay_cells(blue_right, BLUE), {(9, 5)})
 
 
 if __name__ == "__main__":

@@ -254,24 +254,57 @@ class OverlayRenderer:
                   (left_cx, hero.bottom - 34),
                   self.game.font_xs, theme.DIM_CLR, anchor="center")
 
-        # ---- 右栏：4 张模式卡片 ----
+        # ---- 右栏：AI 难度档位选择 + 4 张模式卡片 ----
         right_x = divider_x + 42
         card_w = hero.right - right_x - 42
-        self.blit("选择对战模式", (right_x, hero.y + 38),
+        mouse = self.game._to_canvas(pygame.mouse.get_pos())
+
+        self.blit("AI 对战难度", (right_x, hero.y + 32),
+                  self.game.font_s, theme.GOLD_DEEP)
+        self.game.difficulty_buttons = []
+        difficulties = getattr(self.game, "AI_DIFFICULTIES", None)
+        if difficulties is None:
+            import hex_game as _hg
+            difficulties = _hg.AI_DIFFICULTIES
+        gap = 8
+        pill_w = (card_w - gap * (len(difficulties) - 1)) // len(difficulties)
+        pill_y = hero.y + 60
+        selected_desc = ""
+        for idx, (key, label, desc) in enumerate(difficulties):
+            pill = pygame.Rect(right_x + idx * (pill_w + gap), pill_y, pill_w, 34)
+            self.game.difficulty_buttons.append((pill, key))
+            selected = self.game.ai_difficulty == key
+            hovered = pill.collidepoint(mouse)
+            if selected:
+                selected_desc = desc
+                fill, border, txt_clr = theme.GOLD_DEEP, theme.GOLD_DEEP, theme.WHITE
+            elif hovered:
+                fill, border, txt_clr = theme.GOLD_SOFT, theme.GOLD_DEEP, theme.TEXT_CLR
+            else:
+                fill, border, txt_clr = theme.SIDE_CARD, theme.CHIP_EDGE, theme.TEXT_CLR
+            theme.rrect(screen, pill, fill, 9)
+            pygame.draw.rect(screen, border, pill, 1, border_radius=9)
+            surf = self.game.font_xs.render(label, True, txt_clr)
+            screen.blit(surf, surf.get_rect(center=pill.center))
+
+        if selected_desc:
+            self.blit(selected_desc, (right_x, hero.y + 100),
+                      self.game.font_xs, theme.DIM_CLR)
+
+        self.blit("选择对战模式", (right_x, hero.y + 128),
                   self.game.font_m, theme.TEXT_CLR)
-        self.blit("点击卡片或按数字键 1–4 立即开局", (right_x, hero.y + 72),
+        self.blit("点击卡片或按数字键 1–4 立即开局", (right_x + 148, hero.y + 134),
                   self.game.font_xs, theme.DIM_CLR)
 
         self.game.mode_buttons = []
-        mouse = self.game._to_canvas(pygame.mouse.get_pos())
-        y = hero.y + 114
-        card_h = 84
+        y = hero.y + 166
+        card_h = 78
         for index, mode in enumerate(sorted(GameMode)):
             rect = pygame.Rect(right_x, y, card_w, card_h)
             self.game.mode_buttons.append((rect, mode))
             a = ramp(220 + index * 70, 300)
             if not a:
-                y += card_h + 16
+                y += card_h + 14
                 continue
             hover = rect.collidepoint(mouse)
             card = pygame.Surface((card_w + 16, card_h + 16), pygame.SRCALPHA)
@@ -284,25 +317,25 @@ class OverlayRenderer:
                 2 if hover else 1,
                 border_radius=14,
             )
-            badge = pygame.Rect(24, 24, 40, 40)
+            badge = pygame.Rect(22, 22, 38, 38)
             theme.rrect(card, badge, theme.GOLD if hover else theme.GOLD_SOFT, 10)
             num_color = theme.WHITE if hover else theme.GOLD_DEEP
             number = self.game.font_m.render(str(mode.value), True, num_color)
             card.blit(number, number.get_rect(center=badge.center))
 
             title = self.game.font_m.render(mode.label, True, theme.TEXT_CLR)
-            card.blit(title, title.get_rect(midleft=(80, 34)))
+            card.blit(title, title.get_rect(midleft=(76, 32)))
             desc = self.game.font_xs.render(mode.description, True, theme.DIM_CLR)
-            card.blit(desc, desc.get_rect(midleft=(80, 62)))
+            card.blit(desc, desc.get_rect(midleft=(76, 58)))
 
             arrow = self.game.font_m.render("→", True,
                                             theme.GOLD_DEEP if hover else theme.FAINT_CLR)
-            card.blit(arrow, arrow.get_rect(midright=(card_w - 14, 48)))
+            card.blit(arrow, arrow.get_rect(midright=(card_w - 14, 46)))
 
             card.set_alpha(int(255 * a))
             offset = (1 - a) * 14 - (2 if hover else 0)
             screen.blit(card, (right_x - 8, y - 8 + offset))
-            y += card_h + 16
+            y += card_h + 14
 
     def _draw_overlay_button(self, screen, rect, label, mouse,
                              *, primary=False, accent=None, font=None):

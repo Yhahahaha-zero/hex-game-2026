@@ -395,5 +395,53 @@ class UITest(unittest.TestCase):
         game._run_overlay_action("home")
         self.assertEqual(game.state, hg.S_START)
 
+    def test_start_screen_difficulty_selector_and_ponder_lifecycle(self):
+        import hex_game as hg
+
+        game = hg.HexGame()
+        game.draw()
+        self.assertEqual(len(game.difficulty_buttons), 4)
+        self.assertEqual(game.ai_difficulty, "competition")
+
+        # 确认难度按钮彼此不重叠，且不与 4 张模式卡片重叠
+        for idx, (rect, _) in enumerate(game.difficulty_buttons):
+            for other_rect, _ in game.difficulty_buttons[idx + 1:]:
+                self.assertFalse(rect.colliderect(other_rect))
+            for mode_rect, _ in game.mode_buttons:
+                self.assertFalse(rect.colliderect(mode_rect))
+
+        # 依次点击各档位，确认难度与单步限时正确切换
+        expected_keys = ("easy", "medium", "competition", "master")
+        for (rect, key), expected in zip(game.difficulty_buttons, expected_keys):
+            self.assertEqual(key, expected)
+            game.on_click(rect.center)
+            self.assertEqual(game.ai_difficulty, expected)
+
+        # 以“大师档”开启人机对战，验证 800ms 限时加载器与人类回合后台思考生命周期
+        game.start_mode(GameMode.HUMAN_RED_VS_AI)
+        self.assertEqual(game.state, hg.S_PLAY)
+        self.assertEqual(game.ai_difficulty, "master")
+        loader = game._make_ai_loader()
+        self.assertIsNotNone(loader)
+        master_ai, _ = loader()
+        game.ai = master_ai
+        self.assertAlmostEqual(master_ai.time_limit, 0.80, places=2)
+
+        # 双方各落一子后轮到人类思考，启动并安全终止后台思考线程
+        game.apply_move(5, 5)
+        game.apply_move(6, 4)
+        self.assertTrue(game.is_human_turn())
+        game.update_ponder()
+        self.assertIsNotNone(game._ponder_thread)
+        game._stop_pondering()
+        self.assertIsNone(game._ponder_thread)
+
+        # 切回竞赛默认档并重置回主页
+        game.set_ai_difficulty("competition")
+        self.assertEqual(game.ai_difficulty, "competition")
+        game.reset_match(show_intro=True)
+        self.assertEqual(game.state, hg.S_START)
+        self.assertIsNone(game._ponder_thread)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

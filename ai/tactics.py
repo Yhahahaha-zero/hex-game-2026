@@ -390,6 +390,62 @@ def edge_bridge_mustplay_cells(board, player):
     return mustplay
 
 
+def edge3_bridge_mustplay_cells(board, player):
+    """检测 3 路连边模板（距己方边界 2 格）被对手侵入一侧后的保边反击点。"""
+    _require_color(player)
+    opponent = _opponent(player)
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    mustplay = set()
+
+    if player == RED and rows >= 3:
+        # 顶边 3 路 (q, 2)：左翼 (q,1)/(q,0)，中 (q+1,0)，右翼 (q+1,1)/(q+2,0)
+        for q in range(cols - 2):
+            if grid[2][q] != RED or grid[0][q + 1] != EMPTY:
+                continue
+            a, c0 = grid[1][q], grid[0][q]
+            b, c2 = grid[1][q + 1], grid[0][q + 2]
+            if (a == opponent or c0 == opponent) and b == EMPTY and c2 == EMPTY:
+                mustplay.add((q + 1, 1))
+            if (b == opponent or c2 == opponent) and a == EMPTY and c0 == EMPTY:
+                mustplay.add((q, 1))
+        # 底边 3 路 (q, rows - 3)
+        r_anc, r1, r0 = rows - 3, rows - 2, rows - 1
+        for q in range(2, cols):
+            if grid[r_anc][q] != RED or grid[r0][q - 1] != EMPTY:
+                continue
+            a, c0 = grid[r1][q], grid[r0][q]
+            b, c2 = grid[r1][q - 1], grid[r0][q - 2]
+            if (a == opponent or c0 == opponent) and b == EMPTY and c2 == EMPTY:
+                mustplay.add((q - 1, r1))
+            if (b == opponent or c2 == opponent) and a == EMPTY and c0 == EMPTY:
+                mustplay.add((q, r1))
+    elif player == BLUE and cols >= 3:
+        # 左边 3 路 (2, r)
+        for r in range(rows - 2):
+            if grid[r][2] != BLUE or grid[r + 1][0] != EMPTY:
+                continue
+            a, c0 = grid[r][1], grid[r][0]
+            b, c2 = grid[r + 1][1], grid[r + 2][0]
+            if (a == opponent or c0 == opponent) and b == EMPTY and c2 == EMPTY:
+                mustplay.add((1, r + 1))
+            if (b == opponent or c2 == opponent) and a == EMPTY and c0 == EMPTY:
+                mustplay.add((1, r))
+        # 右边 3 路 (cols - 3, r)
+        c_anc, c1, c0_idx = cols - 3, cols - 2, cols - 1
+        for r in range(2, rows):
+            if grid[r][c_anc] != BLUE or grid[r - 1][c0_idx] != EMPTY:
+                continue
+            a, c0 = grid[r][c1], grid[r][c0_idx]
+            b, c2 = grid[r - 1][c1], grid[r - 2][c0_idx]
+            if (a == opponent or c0 == opponent) and b == EMPTY and c2 == EMPTY:
+                mustplay.add((c1, r - 1))
+            if (b == opponent or c2 == opponent) and a == EMPTY and c0 == EMPTY:
+                mustplay.add((c1, r))
+    return mustplay
+
+
 def bridge_extension_cells(board, player):
     """返回从己方已有棋子出发可一步架设完整双空格桥的跳格延伸点集合。"""
     _require_color(player)

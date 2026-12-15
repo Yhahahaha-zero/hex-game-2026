@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """海克斯棋 pygame 界面：输入、协调、计时和复盘。"""
 import os
+import threading
 
 import pygame
 
@@ -43,6 +44,12 @@ WINDOW_W = BOARD_W + PANEL_W
 AI_DELAY_MS = 350
 WATCH_AUTO_MS = 1600
 CNAMES = {RED: "红方", BLUE: "蓝方"}
+AI_DIFFICULTIES = (
+    ("easy", "入门", "基础规则 · 即时响应"),
+    ("medium", "进阶", "战术启发 · 快速对弈"),
+    ("competition", "强手(竞赛)", "Hybrid-RAVE · 200ms 竞赛基线"),
+    ("master", "大师(长考)", "Hybrid-RAVE · 800ms + 后台预思考"),
+)
 FONT_DIR = r"C:\Windows\Fonts"
 FONT_NAMES = {
     False: ("msyh.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc"),
@@ -153,6 +160,11 @@ class HexGame:
         self.ai_request_id = 0
         self.ai_worker = None
         self._retired_workers = []
+        self._ponder_thread = None
+        self._ponder_cancel = None
+        self._ponder_board_hash = None
+        self.ai_difficulty = "competition"
+        self.difficulty_buttons = []
         self.last_search_stats = ()
         self.last_ai_explanation = None
         self.mode_buttons = []
@@ -393,7 +405,102 @@ class HexGame:
         self.analysis_panel.show()
         return True
 
+    def _unwrap_ai(self):
+        ai = self.ai
+        return getattr(ai, "base_ai", ai) if ai is not None else None
+
+    def _reset_ai_tree(self):
+        target = self._unwrap_ai()
+        resetter = getattr(target, "reset_tree", None)
+        if callable(resetter):
+            resetter()
+
+    def _stop_pondering(self, timeout=0.15):
+        if self._ponder_cancel is not None:
+            self._ponder_cancel.set()
+        thread = self._ponder_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+        self._ponder_thread = None
+        self._ponder_cancel = None
+        self._ponder_board_hash = None
+
+    def update_ponder(self):
+        """人机模式轮到人类思考时，在后台线程预演 MCTS-RAVE 树供下步复用。"""
+        if (self.state != S_PLAY or self.paused
+                or self.mode not in (GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI)
+                or not self.is_human_turn()
+                or not self.board.history
+                or self.ai_difficulty not in ("competition", "master")):
+            if self._ponder_thread is not None:
+                self._stop_pondering()
+            return
+        target = self._unwrap_ai()
+        if target is None or not callable(getattr(target, "ponder", None)):
+            return
+        cur_hash = getattr(self.board, "zobrist_hash", None)
+        if (self._ponder_thread is not None
+                and self._ponder_thread.is_alive()
+                and self._ponder_board_hash == cur_hash):
+            return
+        self._stop_pondering()
+        snapshot = self.board.clone()
+        player_to_move = self.engine.current_color
+        cancel_event = threading.Event()
+        max_sec = 8.0 if self.ai_difficulty == "master" else 4.0
+        thread = threading.Thread(
+            target=target.ponder,
+            args=(snapshot, player_to_move, cancel_event, max_sec),
+            name="hex-ponder",
+            daemon=True,
+        )
+        self._ponder_cancel = cancel_event
+        self._ponder_board_hash = cur_hash
+        self._ponder_thread = thread
+        thread.start()
+
+    def set_ai_difficulty(self, difficulty):
+        valid = {key for key, _, _ in AI_DIFFICULTIES}
+        if difficulty not in valid:
+            return False
+        self._stop_pondering()
+        self.ai_difficulty = difficulty
+        self.ai = None
+        self.sound.play("tick")
+        return True
+
+    def _make_ai_loader(self):
+        difficulty = self.ai_difficulty
+        if difficulty == "competition":
+            return None
+        if difficulty == "easy":
+            def _load_easy():
+                from hex_ai import BasicAI
+                return BasicAI(), None
+            return _load_easy
+        if difficulty == "medium":
+            def _load_medium():
+                from ai.strategic_ai import StrategicAI
+                return StrategicAI(), None
+            return _load_medium
+        if difficulty == "master":
+            def _load_master():
+                from ai.hybrid_ai import HybridAI
+                seed = (self.competition_profile or {}).get("random_seed", 20261025)
+                ai = HybridAI(time_limit=0.80, seed=seed, candidate_limit=28)
+                ai.name = "HybridAI·大师"
+                profile = dict(self.competition_profile or {})
+                profile["profile_name"] = "master-800ms-ponder"
+                profile["ai_engine"] = "hybrid"
+                profile["search_time_limit_ms"] = 800
+                profile["hard_move_limit_ms"] = 1200
+                setattr(ai, "competition_profile", profile)
+                return ai, None
+            return _load_master
+        return None
+
     def _cancel_ai_worker(self, timeout=0.6):
+        self._stop_pondering()
         for retired in self._retired_workers:
             retired.cancel()
         worker = self.ai_worker
@@ -422,6 +529,8 @@ class HexGame:
         self.last_ai_explanation = None
 
     def _reset_transient_state(self):
+        self._stop_pondering()
+        self._reset_ai_tree()
         self._invalidate_analysis(hide=True)
         self._cancel_ai_worker()
         self.timer_history = []
@@ -783,6 +892,10 @@ class HexGame:
         if self._handle_panel_click(pos):
             return
         if self.state == S_START:
+            for rect, diff_key in self.difficulty_buttons:
+                if rect.collidepoint(pos):
+                    self.set_ai_difficulty(diff_key)
+                    return
             for rect, mode in self.mode_buttons:
                 if rect.collidepoint(pos):
                     self.start_mode(mode)
@@ -860,6 +973,8 @@ class HexGame:
             self.panel_message = "当前没有可以悔棋的棋子"
             return False
 
+        self._stop_pondering()
+        self._reset_ai_tree()
         self._cancel_ai_request()
         count = 1
         if self.mode != GameMode.HUMAN_VS_HUMAN:
@@ -899,6 +1014,7 @@ class HexGame:
         return True
 
     def apply_move(self, q, r, reason=None):
+        self._stop_pondering()
         if self.engine.state != STATE_PLAYING:
             return False
         color = self.engine.current_color
@@ -1040,6 +1156,7 @@ class HexGame:
             color,
             self.ai_request_id,
             ai=self.ai,
+            ai_loader=self._make_ai_loader(),
             memory_context=self._memory_context(),
         )
         self.ai_worker.start()
@@ -1133,6 +1250,7 @@ class HexGame:
             self.hover = self.pick(self._to_canvas(pygame.mouse.get_pos()))
             if self.state == S_PLAY and not self.paused:
                 self.update_ai()
+                self.update_ponder()
             elif (self.state == S_WIN and self.mode == GameMode.AI_VS_AI
                   and not self.paused and self.win_at
                   and pygame.time.get_ticks() - self.win_at > WATCH_AUTO_MS):
@@ -1267,9 +1385,15 @@ class HexGame:
                 f"{hint}"
             )
         progress = self._ai_progress_text()
+        ponder_text = ""
+        if self._ponder_thread is not None and self._ponder_thread.is_alive():
+            target = self._unwrap_ai()
+            iters = int(getattr(target, "last_ponder_iterations", 0) or 0)
+            if iters > 0:
+                ponder_text = f"预思考 {iters}次"
         parts = [
             part for part in (
-                self.ai_status_message, progress, self.panel_message
+                self.ai_status_message, progress, ponder_text, self.panel_message
             ) if part
         ]
         return "\n".join(self._competition_status_lines(" · ".join(parts)))

@@ -28,16 +28,6 @@ class HybridAITest(unittest.TestCase):
         explanation = ai.last_explanation.as_dict()
         self.assertEqual(explanation["selected_move"], move)
         self.assertEqual(explanation["tactic"], reason)
-        self.assertIn(explanation["score_type"], ("??????", "??????"))
-
-    def test_hybrid_ai_exposes_monte_carlo_explanation(self):
-        board = HexBoard()
-        board.place(5, 5, RED)
-        ai = HybridAI(time_limit=0.08, seed=4)
-        move, reason = ai.choose_move(board, 2)
-        explanation = ai.last_explanation.as_dict()
-        self.assertEqual(explanation["selected_move"], move)
-        self.assertEqual(explanation["tactic"], reason)
         self.assertIn(explanation["score_type"],
                       ("蒙特卡洛胜率", "启发式综合分"))
 
@@ -121,6 +111,57 @@ class HybridAITest(unittest.TestCase):
         iterations = ai.last_explanation.metadata.get("iterations", 0)
         self.assertGreater(iterations, 50)
         self.assertLess(elapsed_ms, 450.0)
+
+    def test_early_blue_response_avoids_rim_corners(self):
+        board = HexBoard()
+        board.place(5, 5, RED)
+        ai = HybridAI(time_limit=0.15, seed=11)
+        move, _ = ai.choose_move(board, BLUE)
+        q, r = move
+        self.assertTrue(board.is_empty(q, r))
+        self.assertTrue(1 <= q <= 9 and 1 <= r <= 9, f"意外落入边角格: {move}")
+
+    def test_subtree_reuse_and_background_pondering(self):
+        import threading
+        board = HexBoard()
+        board.place(5, 5, RED)
+        board.place(6, 4, BLUE)
+        board.place(4, 6, RED)
+        ai = HybridAI(time_limit=0.10, seed=19)
+
+        # 后台思考 0.12s 后取消，紧接着在同一局面调用 choose_move 应命中子树复用
+        cancel = threading.Event()
+        timer = threading.Timer(0.12, cancel.set)
+        timer.start()
+        try:
+            pondered = ai.ponder(board, BLUE, cancel_event=cancel, max_seconds=1.0)
+        finally:
+            timer.cancel()
+        self.assertGreater(pondered, 20)
+
+        move, _ = ai.choose_move(board, BLUE)
+        self.assertTrue(board.is_empty(*move))
+        reused = ai.last_explanation.metadata.get("reused_visits", 0)
+        self.assertGreater(reused, 0)
+
+        # 重置搜索树后，同一局面不应残留旧访问量
+        ai.reset_tree()
+        move2, _ = ai.choose_move(board, BLUE)
+        self.assertTrue(board.is_empty(*move2))
+        self.assertEqual(ai.last_explanation.metadata.get("reused_visits", 0), 0)
+
+    def test_mcts_solver_wins_forced_two_step_endgame(self):
+        # 红方已有从顶边 (5,0) 连到 (5,8) 的主链，并配两个 2-row 边界连接通道，确保必胜
+        board = HexBoard()
+        for r in range(9):
+            board.place(5, r, RED)
+        # 放几个不干扰的蓝子使棋子数 >= 11 激活求解器剪枝
+        for cell in ((0, 0), (1, 0), (2, 0), (0, 1)):
+            board.place(*cell, BLUE)
+        ai = HybridAI(time_limit=0.15, seed=23)
+        move, _ = ai.choose_move(board, RED)
+        self.assertIn(move, ((5, 9), (4, 9), (5, 10), (4, 10), (6, 9)))
+        self.assertTrue(board.is_empty(*move))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

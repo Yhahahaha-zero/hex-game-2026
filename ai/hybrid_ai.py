@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Two-Distance 势能评估 + 桥/死格战术 + 多层 MCTS-RAVE（Save-Bridge Rollout）的 HybridAI。"""
+"""Two-Distance 评估 + 桥/3路边/死格战术 + MCTS-RAVE-Solver（渐进拓宽、子树复用与预思考）的 HybridAI。"""
 import math
 import random
+import threading
 import time
 
 from ai.evaluation import (clone_board, connection_cost, evaluate_position,
@@ -11,6 +12,7 @@ from ai.explanation import AIExplanation
 from ai.tactics import (BRIDGE_PATTERNS, block_multiple_threats,
                         boundary_bridge_bonus, bridge_extension_cells,
                         bridge_mustplay_cells, bridge_score_map, dead_cells,
+                        edge3_bridge_mustplay_cells,
                         edge_bridge_mustplay_cells, find_double_threat_moves,
                         opponent_double_threat_replies, opponent_threats,
                         shortest_path_key_weights)
@@ -20,17 +22,31 @@ from hex_board import BLUE, COLS, DIRS, EMPTY, NEIGHBOR_TABLE, RED, ROWS
 
 INF = 10_000.0
 TOTAL = ROWS * COLS
-RAVE_EXPLORE = 0.25
-RAVE_EQUIV_BIAS = 0.001
+RAVE_EXPLORE = 0.22
+RAVE_EQUIV_BIAS = 0.0008
 EXPAND_THRESHOLD = 4
 ROOT_PRIOR_VISITS = 8.0
+PW_BASE = 6
+PW_COEFF = 2.2
+
+# 蓝方针对红方中心开局 6F(5,5) 的经典强应对集合
+_BLUE_RESPONSES_TO_CENTER = frozenset({
+    (4, 6), (6, 4), (5, 4), (5, 6), (4, 5), (6, 5), (3, 7), (7, 3),
+})
 
 
 def _build_flat_tables():
-    """预计算扁平索引邻接表与 O(1) 保桥查表（石桥 + 边路 2 路桥）。"""
+    """预计算扁平索引邻接表、中心排序分与 O(1) 保桥查表（石桥 + 2路边桥 + 3路连边模板）。"""
     flat_neighbors = tuple(
         tuple(nr * COLS + nq for nq, nr in NEIGHBOR_TABLE[idx])
         for idx in range(TOTAL)
+    )
+
+    # 预计算每个格子的中心+短对角线静态优先级（供内部节点排序）
+    static_order_score = tuple(
+        -(abs(q - 5) + abs(r - 5)) - 0.65 * abs((q + r) - 10)
+        for r in range(ROWS)
+        for q in range(COLS)
     )
 
     stone_saves = [[] for _ in range(TOTAL)]
@@ -56,28 +72,24 @@ def _build_flat_tables():
         RED: [[] for _ in range(TOTAL)],
         BLUE: [[] for _ in range(TOTAL)],
     }
-    # 红方顶边 2 路 (q, 1) -> (q, 0) / (q + 1, 0)
+    # 红方顶/底 2 路桥
     for q in range(COLS - 1):
         anchor = 1 * COLS + q
-        p1 = q
-        p2 = q + 1
+        p1, p2 = q, q + 1
         edge_saves[RED][p1].append((anchor, p2))
         edge_saves[RED][p2].append((anchor, p1))
-    # 红方底边 2 路 (q, 9) -> (q, 10) / (q - 1, 10)
     for q in range(1, COLS):
         anchor = (ROWS - 2) * COLS + q
         p1 = (ROWS - 1) * COLS + q
         p2 = (ROWS - 1) * COLS + (q - 1)
         edge_saves[RED][p1].append((anchor, p2))
         edge_saves[RED][p2].append((anchor, p1))
-    # 蓝方左边 2 路 (1, r) -> (0, r) / (0, r + 1)
+    # 蓝方左/右 2 路桥
     for r in range(ROWS - 1):
         anchor = r * COLS + 1
-        p1 = r * COLS
-        p2 = (r + 1) * COLS
+        p1, p2 = r * COLS, (r + 1) * COLS
         edge_saves[BLUE][p1].append((anchor, p2))
         edge_saves[BLUE][p2].append((anchor, p1))
-    # 蓝方右边 2 路 (9, r) -> (10, r) / (10, r - 1)
     for r in range(1, ROWS):
         anchor = r * COLS + (COLS - 2)
         p1 = r * COLS + (COLS - 1)
@@ -85,17 +97,65 @@ def _build_flat_tables():
         edge_saves[BLUE][p1].append((anchor, p2))
         edge_saves[BLUE][p2].append((anchor, p1))
 
+    # 3 路连边模板查表：(anchor, center_edge, reply_r1, wing_edge)
+    # 对手落子入侵一翼时，只要 anchor 为己子且 center_edge/reply_r1/wing_edge 全空，立即下 reply_r1 保边
+    edge3_saves = {
+        RED: [[] for _ in range(TOTAL)],
+        BLUE: [[] for _ in range(TOTAL)],
+    }
+    for q in range(COLS - 2):
+        anc = 2 * COLS + q
+        a, c0 = 1 * COLS + q, q
+        c1 = q + 1
+        b, c2 = 1 * COLS + (q + 1), q + 2
+        edge3_saves[RED][a].append((anc, c1, b, c2))
+        edge3_saves[RED][c0].append((anc, c1, b, c2))
+        edge3_saves[RED][b].append((anc, c1, a, c0))
+        edge3_saves[RED][c2].append((anc, c1, a, c0))
+    for q in range(2, COLS):
+        anc = (ROWS - 3) * COLS + q
+        a, c0 = (ROWS - 2) * COLS + q, (ROWS - 1) * COLS + q
+        c1 = (ROWS - 1) * COLS + (q - 1)
+        b, c2 = (ROWS - 2) * COLS + (q - 1), (ROWS - 1) * COLS + (q - 2)
+        edge3_saves[RED][a].append((anc, c1, b, c2))
+        edge3_saves[RED][c0].append((anc, c1, b, c2))
+        edge3_saves[RED][b].append((anc, c1, a, c0))
+        edge3_saves[RED][c2].append((anc, c1, a, c0))
+    for r in range(ROWS - 2):
+        anc = r * COLS + 2
+        a, c0 = r * COLS + 1, r * COLS
+        c1 = (r + 1) * COLS
+        b, c2 = (r + 1) * COLS + 1, (r + 2) * COLS
+        edge3_saves[BLUE][a].append((anc, c1, b, c2))
+        edge3_saves[BLUE][c0].append((anc, c1, b, c2))
+        edge3_saves[BLUE][b].append((anc, c1, a, c0))
+        edge3_saves[BLUE][c2].append((anc, c1, a, c0))
+    for r in range(2, ROWS):
+        anc = r * COLS + (COLS - 3)
+        a, c0 = r * COLS + (COLS - 2), r * COLS + (COLS - 1)
+        c1 = (r - 1) * COLS + (COLS - 1)
+        b, c2 = (r - 1) * COLS + (COLS - 2), (r - 2) * COLS + (COLS - 1)
+        edge3_saves[BLUE][a].append((anc, c1, b, c2))
+        edge3_saves[BLUE][c0].append((anc, c1, b, c2))
+        edge3_saves[BLUE][b].append((anc, c1, a, c0))
+        edge3_saves[BLUE][c2].append((anc, c1, a, c0))
+
     return (
         flat_neighbors,
+        static_order_score,
         tuple(tuple(items) for items in stone_saves),
-        {
-            color: tuple(tuple(items) for items in table)
-            for color, table in edge_saves.items()
-        },
+        {c: tuple(tuple(items) for items in tbl) for c, tbl in edge_saves.items()},
+        {c: tuple(tuple(items) for items in tbl) for c, tbl in edge3_saves.items()},
     )
 
 
-_FLAT_NEIGHBORS, _STONE_BRIDGE_SAVES, _EDGE_BRIDGE_SAVES = _build_flat_tables()
+(
+    _FLAT_NEIGHBORS,
+    _STATIC_ORDER_SCORE,
+    _STONE_BRIDGE_SAVES,
+    _EDGE_BRIDGE_SAVES,
+    _EDGE3_BRIDGE_SAVES,
+) = _build_flat_tables()
 
 
 def _neighbors(q, r):
@@ -137,10 +197,11 @@ def evaluate(board, player):
     return (opponent_distance - my_distance) * 10.0 + norm * 30.0
 
 
-def _ranked_candidates(board, player, limit=32, dead=None):
-    """融合 Two-Distance 势能、最短路径、桥型/跳桥延伸与局部形态生成候选排序。"""
+def _ranked_candidates(board, player, limit=26, dead=None):
+    """融合 Two-Distance 势能、最短路径、石桥/2路/3路边桥与开局中腹修正生成候选排序。"""
     opponent = BLUE if player == RED else RED
     dead_set = dead_cells(board) if dead is None else dead
+    move_count = len(board.history)
 
     my_pot = two_distance_potentials(board, player)
     opp_pot = two_distance_potentials(board, opponent)
@@ -151,12 +212,26 @@ def _ranked_candidates(board, player, limit=32, dead=None):
     candidates.update(bridge_extension_cells(board, player))
     candidates.update(bridge_extension_cells(board, opponent))
 
-    my_mustplay = bridge_mustplay_cells(board, player) | edge_bridge_mustplay_cells(board, player)
-    opp_mustplay = bridge_mustplay_cells(board, opponent) | edge_bridge_mustplay_cells(board, opponent)
+    my_mustplay = (
+        bridge_mustplay_cells(board, player)
+        | edge_bridge_mustplay_cells(board, player)
+    )
+    opp_mustplay = (
+        bridge_mustplay_cells(board, opponent)
+        | edge_bridge_mustplay_cells(board, opponent)
+    )
+    my_edge3 = edge3_bridge_mustplay_cells(board, player)
     candidates.update(my_mustplay)
     candidates.update(opp_mustplay)
+    candidates.update(my_edge3)
 
-    # 纳入双方 Two-Distance 最关键的空位热点
+    # 早盘纳入蓝方经典中心反击集合
+    is_blue_reply_center = (
+        move_count == 1 and player == BLUE and board.grid[5][5] == RED
+    )
+    if is_blue_reply_center:
+        candidates.update(_BLUE_RESPONSES_TO_CENTER)
+
     if my_pot:
         my_min = min(my_pot.values())
         for cell, val in my_pot.items():
@@ -185,28 +260,43 @@ def _ranked_candidates(board, player, limit=32, dead=None):
 
     my_min_pot = min(my_pot.values()) if my_pot else 22
     opp_min_pot = min(opp_pot.values()) if opp_pot else 22
+    early_game = move_count < 10
 
-    # 先用快速特征粗排，再对前 24 个候选做精确 0-1 BFS 距离差评分
     prelim = []
     for move in live_candidates:
         q, r = move
         s = 0.0
         if move in my_pot:
-            s += max(0.0, (my_min_pot + 4 - my_pot[move])) * 2.2
+            s += max(0.0, (my_min_pot + 4 - my_pot[move])) * 2.1
         if move in opp_pot:
             s += max(0.0, (opp_min_pot + 4 - opp_pot[move])) * 1.9
-        s += my_bridge_scores.get(move, 0.0) * 1.8
-        s += opp_bridge_scores.get(move, 0.0) * 1.1
+        s += my_bridge_scores.get(move, 0.0) * 1.9
+        s += opp_bridge_scores.get(move, 0.0) * 1.15
         if move in my_mustplay:
-            s += 5.5
+            s += 6.5
+        if move in my_edge3:
+            s += 4.2
         if move in opp_mustplay:
             s += 2.2
         if move in my_ext:
-            s += 1.4
-        s += boundary_bridge_bonus(board, q, r, player) * 1.5
+            s += 1.5
+        s += boundary_bridge_bonus(board, q, r, player) * 1.4
         s += key_weights.get(move, 0) * 1.6
         s += _local_score(board, q, r, player) * 0.7
-        s += _center_score(q, r) * 0.3
+        s += _center_score(q, r) * (0.95 if early_game else 0.30)
+
+        # 早盘修正：压低无邻子支撑的边角漂移点（避免开局第 2–4 手下 1K / 10C），奖励中腹短对角线
+        if early_game:
+            on_rim = q in (0, COLS - 1) or r in (0, ROWS - 1)
+            if on_rim and move not in my_mustplay:
+                s -= 6.0
+            elif (q in (1, COLS - 2) or r in (1, ROWS - 2)) and move not in my_mustplay:
+                s -= 2.0
+            if 2 <= q <= 8 and 2 <= r <= 8 and abs((q + r) - 10) <= 2:
+                s += 2.2
+            if is_blue_reply_center and move in _BLUE_RESPONSES_TO_CENTER:
+                s += 4.5
+
         prelim.append((s, move))
 
     prelim.sort(key=lambda item: (-item[0], item[1][0], item[1][1]))
@@ -221,7 +311,7 @@ def _ranked_candidates(board, player, limit=32, dead=None):
     return scored[:limit]
 
 
-def _candidate_moves(board, player, limit=32):
+def _candidate_moves(board, player, limit=26):
     return [move for _, move in _ranked_candidates(board, player, limit)]
 
 
@@ -252,7 +342,7 @@ def _rerank_with_threat_safety(board, player, ranked, reply_limit=14,
 
 
 def _red_won_flat(flat):
-    """在满盘 11×11 扁平数组上执行单次红方连通检测（Hex 无和棋：红未连通则蓝必胜）。"""
+    """在扁平数组上检测红方是否连通上下边界。"""
     stack = []
     seen = bytearray(TOTAL)
     for idx in range(COLS):
@@ -274,20 +364,53 @@ def _red_won_flat(flat):
     return False
 
 
+def _blue_won_flat(flat):
+    """在扁平数组上检测蓝方是否连通左右边界。"""
+    stack = []
+    seen = bytearray(TOTAL)
+    for idx in range(0, TOTAL, COLS):
+        if flat[idx] == BLUE:
+            stack.append(idx)
+            seen[idx] = 1
+    right_col = COLS - 1
+    neighbors = _FLAT_NEIGHBORS
+    while stack:
+        cur = stack.pop()
+        if cur % COLS == right_col:
+            return True
+        for nb in neighbors[cur]:
+            if not seen[nb] and flat[nb] == BLUE:
+                if nb % COLS == right_col:
+                    return True
+                seen[nb] = 1
+                stack.append(nb)
+    return False
+
+
+def _color_won_flat(flat, color):
+    return _red_won_flat(flat) if color == RED else _blue_won_flat(flat)
+
+
 def _save_bridge_reply(flat, last_idx, current):
-    """若对手刚落子入侵己方石桥或边路 2 路桥，O(1) 返回保桥必应点，否则返回 -1。"""
+    """若对手刚落子入侵己方石桥、2 路边桥或 3 路连边模板，O(1) 返回保桥必应点，否则返回 -1。"""
     for a1, a2, partner in _STONE_BRIDGE_SAVES[last_idx]:
         if flat[partner] == EMPTY and flat[a1] == current and flat[a2] == current:
             return partner
     for anchor, partner in _EDGE_BRIDGE_SAVES[current][last_idx]:
         if flat[partner] == EMPTY and flat[anchor] == current:
             return partner
+    for anchor, center_edge, reply_r1, wing_edge in _EDGE3_BRIDGE_SAVES[current][last_idx]:
+        if (flat[anchor] == current
+                and flat[center_edge] == EMPTY
+                and flat[reply_r1] == EMPTY
+                and flat[wing_edge] == EMPTY):
+            return reply_r1
     return -1
 
 
 def _fast_save_bridge_rollout(flat, empties, pos, n_empty, to_move, last_idx,
                               red_mask, blue_mask, rng):
-    """基于 Save-Bridge 策略与 Fisher-Yates O(1) 抽样的极速满盘模拟。"""
+    """基于石桥/2路/3路 Save-Bridge 策略与 Fisher-Yates O(1) 抽样的极速满盘模拟。"""
     current = to_move
     randrange = rng.randrange
     while n_empty > 0:
@@ -297,7 +420,6 @@ def _fast_save_bridge_rollout(flat, empties, pos, n_empty, to_move, last_idx,
         if idx < 0:
             k = randrange(n_empty)
             idx = empties[k]
-        # O(1) swap-remove from empties
         n_empty -= 1
         p = pos[idx]
         tail = empties[n_empty]
@@ -318,12 +440,12 @@ def _fast_save_bridge_rollout(flat, empties, pos, n_empty, to_move, last_idx,
 
 
 class _RAVENode:
-    """轻量化 MCTS-RAVE 节点（不持有棋盘副本，内存占用极低）。"""
+    """支持 Progressive Widening、MCTS-Solver 与子树复用的轻量化 RAVE 节点。"""
 
     __slots__ = (
         "to_move", "move_idx", "parent", "visits", "wins",
-        "prior_visits", "prior_wins", "children",
-        "amaf_visits", "amaf_wins", "expanded",
+        "prior_visits", "prior_wins", "children", "untried",
+        "amaf_visits", "amaf_wins", "expanded", "proven_winner",
     )
 
     def __init__(self, to_move, move_idx=-1, parent=None,
@@ -336,19 +458,56 @@ class _RAVENode:
         self.prior_visits = prior_visits
         self.prior_wins = prior_wins
         self.children = {}
+        self.untried = None
         self.amaf_visits = {}
         self.amaf_wins = {}
         self.expanded = False
+        self.proven_winner = 0
+
+
+def _ordered_internal_untried(flat, empties, n_empty, to_move, last_idx):
+    """为内部节点生成按局部战术优先级排序的未展开着法列表（栈尾为最高优先，供 pop() O(1) 取出）。"""
+    reply = _save_bridge_reply(flat, last_idx, to_move) if last_idx >= 0 else -1
+    hot_neighbors = set(_FLAT_NEIGHBORS[last_idx]) if last_idx >= 0 else ()
+    scores = _STATIC_ORDER_SCORE
+    # 升序排列，列表尾部优先级最高，pop() 即取出最佳未展开着法
+    items = []
+    for i in range(n_empty):
+        idx = empties[i]
+        s = scores[idx]
+        if idx == reply:
+            s += 100.0
+        elif idx in hot_neighbors:
+            s += 10.0
+        items.append((s, idx))
+    items.sort()
+    return [idx for _, idx in items]
 
 
 def _select_rave_child(node):
-    """按 UCT + MC-RAVE 混合公式选择子节点。"""
+    """结合 MCTS-Solver 精确胜负与 UCT-RAVE 选择最优子节点。"""
+    to_move = node.to_move
+    opponent = BLUE if to_move == RED else RED
+
+    # 1. 若已有数学证明必胜的子节点，立即选择
+    for child in node.children.values():
+        if child.proven_winner == to_move:
+            return child
+
     log_parent = math.log(node.visits + 1.0)
     amaf_v = node.amaf_visits
     amaf_w = node.amaf_wins
     best_child = None
     best_score = -1e9
+    fallback_child = None
+    fallback_visits = -1
+
     for move_idx, child in node.children.items():
+        if child.proven_winner == opponent:
+            if child.visits > fallback_visits:
+                fallback_visits = child.visits
+                fallback_child = child
+            continue
         v = child.visits + child.prior_visits
         q_mc = (child.wins + child.prior_wins) / v if v > 0.0 else 0.5
         av = amaf_v.get(move_idx, 0)
@@ -363,91 +522,110 @@ def _select_rave_child(node):
         if score > best_score:
             best_score = score
             best_child = child
-    return best_child
+    return best_child if best_child is not None else fallback_child
 
 
-def _expand_internal_node(node, empties, n_empty):
-    """展开非根节点，创建剩余空位的轻量 RAVE 子节点。"""
+def _widen_node(node):
+    """按渐进拓宽（Progressive Widening）从 untried 取出下一个高优先着法实例化子节点。"""
+    if not node.untried:
+        return None
+    next_idx = node.untried.pop()
     next_player = BLUE if node.to_move == RED else RED
-    children = node.children
-    for i in range(n_empty):
-        idx = empties[i]
-        children[idx] = _RAVENode(next_player, move_idx=idx, parent=node)
-    node.expanded = True
+    child = _RAVENode(next_player, move_idx=next_idx, parent=node)
+    node.children[next_idx] = child
+    return child
 
 
-def _mcts_rave(board, player, ranked_candidates, deadline, rng,
-               danger_map=None, cancel_event=None):
-    """多层 MCTS-RAVE 树搜索 + Save-Bridge 快速模拟。"""
-    if not ranked_candidates:
-        return None, 0, {}
-
+def _seed_root_node(root, root_flat, ranked_candidates, danger_map=None):
+    """在新建或复用的根节点上补充并校准启发式先验。"""
     danger_map = danger_map or {}
-    root_flat = [board.grid[r][c] for r in range(ROWS) for c in range(COLS)]
-    base_empties = [idx for idx, val in enumerate(root_flat) if val == EMPTY]
-    base_n_empty = len(base_empties)
-    if base_n_empty == 0:
-        return None, 0, {}
-
-    base_pos = [-1] * TOTAL
-    for i, idx in enumerate(base_empties):
-        base_pos[idx] = i
-
-    # 将启发式分数归一化到先验胜率 [0.35, 0.72]，危险着法强力压低
-    scores = [score for score, _ in ranked_candidates]
-    s_min, s_max = min(scores), max(scores)
-    span = max(1e-6, s_max - s_min)
-
-    root = _RAVENode(player)
-    next_player = BLUE if player == RED else RED
-    candidate_indices = []
-    for score, (q, r) in ranked_candidates:
-        idx = r * COLS + q
-        if root_flat[idx] != EMPTY:
-            continue
-        candidate_indices.append(idx)
-        norm = (score - s_min) / span if s_max > s_min else 0.5
-        prior_prob = 0.35 + 0.37 * norm
-        if (q, r) in danger_map:
-            prior_prob = 0.05
-        root.children[idx] = _RAVENode(
-            next_player,
-            move_idx=idx,
-            parent=root,
-            prior_visits=ROOT_PRIOR_VISITS,
-            prior_wins=ROOT_PRIOR_VISITS * prior_prob,
-        )
+    next_player = BLUE if root.to_move == RED else RED
+    if ranked_candidates:
+        scores = [score for score, _ in ranked_candidates]
+        s_min, s_max = min(scores), max(scores)
+        span = max(1e-6, s_max - s_min)
+        for score, (q, r) in ranked_candidates:
+            idx = r * COLS + q
+            if root_flat[idx] != EMPTY:
+                continue
+            norm = (score - s_min) / span if s_max > s_min else 0.5
+            prior_prob = 0.05 if (q, r) in danger_map else (0.35 + 0.37 * norm)
+            existing = root.children.get(idx)
+            if existing is None:
+                root.children[idx] = _RAVENode(
+                    next_player,
+                    move_idx=idx,
+                    parent=root,
+                    prior_visits=ROOT_PRIOR_VISITS,
+                    prior_wins=ROOT_PRIOR_VISITS * prior_prob,
+                )
+            else:
+                existing.parent = root
+                existing.prior_visits = ROOT_PRIOR_VISITS
+                existing.prior_wins = ROOT_PRIOR_VISITS * prior_prob
+    # 若危险着法被剔除出安全搜索集，临时限制根节点只保留安全候选
+    if danger_map and ranked_candidates:
+        allowed = {r * COLS + q for _, (q, r) in ranked_candidates}
+        for idx in list(root.children.keys()):
+            if idx not in allowed:
+                del root.children[idx]
+    root.untried = []
     root.expanded = True
 
-    if not candidate_indices:
-        return None, 0, {}
-    if len(candidate_indices) == 1:
-        only = candidate_indices[0]
-        move = (only % COLS, only // COLS)
-        return move, 1, {move: [1, 1.0]}
 
-    root_last_idx = -1
-    if board.history:
-        lq, lr, _ = board.history[-1]
-        root_last_idx = lr * COLS + lq
+def _run_rave_simulations(root, root_flat, base_empties, base_pos,
+                          root_red_count, root_blue_count, root_last_idx,
+                          deadline, rng, cancel_event=None,
+                          min_iterations=8, stop_on_root_proven=True):
+    """在给定根节点上执行 MCTS-RAVE + Progressive Widening + MCTS-Solver 模拟循环。"""
+    base_n_empty = len(base_empties)
+    if base_n_empty == 0 or not root.children:
+        return 0
 
     iterations = 0
-    while iterations < 8 or time.perf_counter() < deadline:
+    while iterations < min_iterations or time.perf_counter() < deadline:
         if cancel_event is not None and cancel_event.is_set():
+            break
+        if stop_on_root_proven and root.proven_winner == root.to_move:
             break
 
         flat = root_flat[:]
         empties = base_empties[:]
         pos = base_pos[:]
         n_empty = base_n_empty
+        red_count = root_red_count
+        blue_count = root_blue_count
         red_mask = 0
         blue_mask = 0
         last_idx = root_last_idx
 
-        # 1. Selection（树下降）
+        # 1. Selection & Progressive Widening
         node = root
-        while node.expanded and node.children and n_empty > 0:
-            child = _select_rave_child(node)
+        while node.proven_winner == 0 and n_empty > 0:
+            if not node.expanded:
+                if node.visits >= EXPAND_THRESHOLD:
+                    node.untried = _ordered_internal_untried(
+                        flat, empties, n_empty, node.to_move, last_idx
+                    )
+                    node.expanded = True
+                else:
+                    break
+
+            # 非根节点按渐进拓宽逐步开放新分支
+            if node.untried:
+                max_children = PW_BASE + int(PW_COEFF * math.sqrt(node.visits + 1))
+                if len(node.children) < max_children:
+                    child = _widen_node(node)
+                else:
+                    child = _select_rave_child(node)
+            elif node.children:
+                child = _select_rave_child(node)
+            else:
+                break
+
+            if child is None:
+                break
+
             idx = child.move_idx
             n_empty -= 1
             p = pos[idx]
@@ -458,46 +636,59 @@ def _mcts_rave(board, player, ranked_candidates, deadline, rng,
             mover = node.to_move
             flat[idx] = mover
             if mover == RED:
+                red_count += 1
                 red_mask |= 1 << idx
             else:
+                blue_count += 1
                 blue_mask |= 1 << idx
             last_idx = idx
             node = child
 
-        # 2. Expansion（达到访问阈值后惰性展开内部节点）
-        if not node.expanded and n_empty > 0 and node.visits >= EXPAND_THRESHOLD:
-            _expand_internal_node(node, empties, n_empty)
-            if node.children:
-                child = _select_rave_child(node)
-                idx = child.move_idx
-                n_empty -= 1
-                p = pos[idx]
-                tail = empties[n_empty]
-                empties[p] = tail
-                pos[tail] = p
+            # 树内终局早停（仅在棋子数 >= 11 时检测，避免开局浪费）
+            if node.proven_winner == 0:
+                cnt = red_count if mover == RED else blue_count
+                if cnt >= ROWS and _color_won_flat(flat, mover):
+                    node.proven_winner = mover
+                    break
 
-                mover = node.to_move
-                flat[idx] = mover
-                if mover == RED:
-                    red_mask |= 1 << idx
-                else:
-                    blue_mask |= 1 << idx
-                last_idx = idx
-                node = child
+            # 新创建的未访问节点直接进入模拟
+            if node.visits == 0:
+                break
 
-        # 3. Simulation（Save-Bridge 极速满盘模拟）
-        winner, red_mask, blue_mask = _fast_save_bridge_rollout(
-            flat, empties, pos, n_empty, node.to_move, last_idx,
-            red_mask, blue_mask, rng,
-        )
+        # 2. Simulation（若节点已数学证明胜负则直接跳出，免跑模拟）
+        if node.proven_winner != 0:
+            winner = node.proven_winner
+        else:
+            winner, red_mask, blue_mask = _fast_save_bridge_rollout(
+                flat, empties, pos, n_empty, node.to_move, last_idx,
+                red_mask, blue_mask, rng,
+            )
 
-        # 4. Backpropagation（同时更新 MC 与 AMAF/RAVE 统计）
+        # 3. Backpropagation（MC + AMAF/RAVE + MCTS-Solver 胜负传播）
         cur = node
         while cur is not None:
             cur.visits += 1
             parent = cur.parent
             if parent is not None and winner == parent.to_move:
                 cur.wins += 1.0
+
+            # MCTS-Solver 向上传播精确胜负
+            if cur.proven_winner == 0 and cur.expanded and cur.children:
+                to_move = cur.to_move
+                opp = BLUE if to_move == RED else RED
+                any_win = False
+                all_loss = not cur.untried
+                for ch in cur.children.values():
+                    if ch.proven_winner == to_move:
+                        any_win = True
+                        break
+                    if ch.proven_winner != opp:
+                        all_loss = False
+                if any_win:
+                    cur.proven_winner = to_move
+                elif all_loss:
+                    cur.proven_winner = opp
+
             if cur.expanded and cur.children:
                 mask = red_mask if cur.to_move == RED else blue_mask
                 won = 1.0 if winner == cur.to_move else 0.0
@@ -511,29 +702,54 @@ def _mcts_rave(board, player, ranked_candidates, deadline, rng,
 
         iterations += 1
 
-    # 汇总根节点统计（选访问量最高的稳健着法，并结合胜率破平）
+    return iterations
+
+
+def _extract_best_from_root(root):
+    """汇总根节点访问与胜率统计，优先返回 MCTS-Solver 证明必胜着法。"""
     stats = {}
     best_move = None
     best_key = None
+    to_move = root.to_move
+    opponent = BLUE if to_move == RED else RED
+
     for idx, child in root.children.items():
         move = (idx % COLS, idx // COLS)
         stats[move] = [child.visits, child.wins]
         win_rate = child.wins / child.visits if child.visits > 0 else 0.0
         amaf_v = root.amaf_visits.get(idx, 0)
         amaf_rate = root.amaf_wins[idx] / amaf_v if amaf_v > 0 else win_rate
-        key = (child.visits, win_rate, amaf_rate, -move[0], -move[1])
+        proven_rank = (
+            2 if child.proven_winner == to_move
+            else (0 if child.proven_winner == opponent else 1)
+        )
+        key = (proven_rank, child.visits, win_rate, amaf_rate, -move[0], -move[1])
         if best_key is None or key > best_key:
             best_key = key
             best_move = move
+    return best_move, stats
 
-    return best_move, iterations, stats
+
+def _board_state_tuple(board):
+    flat = [board.grid[r][c] for r in range(ROWS) for c in range(COLS)]
+    empties = [idx for idx, val in enumerate(flat) if val == EMPTY]
+    pos = [-1] * TOTAL
+    for i, idx in enumerate(empties):
+        pos[idx] = i
+    red_count = flat.count(RED)
+    blue_count = flat.count(BLUE)
+    last_idx = -1
+    if board.history:
+        lq, lr, _ = board.history[-1]
+        last_idx = lr * COLS + lq
+    return flat, empties, pos, red_count, blue_count, last_idx
 
 
 class HybridAI:
     name = "HybridAI"
     time_limit_ms = 200
 
-    def __init__(self, time_limit=0.20, seed=None, candidate_limit=32):
+    def __init__(self, time_limit=0.20, seed=None, candidate_limit=26):
         self.time_limit = max(0.08, float(time_limit))
         self.time_limit_ms = int(self.time_limit * 1000)
         self.candidate_limit = max(20, int(candidate_limit))
@@ -542,11 +758,106 @@ class HybridAI:
         self.last_explanation = None
         self.analysis_candidate_limit = 8
 
+        # 子树复用与后台预思考缓存
+        self._tree_lock = threading.Lock()
+        self._cached_root = None
+        self._cached_history = ()
+        self._cached_player = None
+        self.last_ponder_iterations = 0
+
     def set_seed(self, seed):
         self.rng.seed(seed)
 
     def set_cancel_event(self, cancel_event):
         self._cancel_event = cancel_event
+
+    def reset_tree(self):
+        """清空缓存搜索树（新局、悔棋或换模式时调用）。"""
+        with self._tree_lock:
+            self._cached_root = None
+            self._cached_history = ()
+            self._cached_player = None
+            self.last_ponder_iterations = 0
+
+    def _try_reuse_subtree(self, board, player):
+        """若当前棋盘是上次搜索/预思考根节点的同局面或 1~2 步后继，直接复用对应子树。"""
+        with self._tree_lock:
+            root = self._cached_root
+            cached_hist = self._cached_history
+            cached_player = self._cached_player
+        if root is None:
+            return None, 0
+
+        cur_hist = tuple(board.history)
+        delta = len(cur_hist) - len(cached_hist)
+        if delta < 0 or delta > 2:
+            return None, 0
+        if cur_hist[:len(cached_hist)] != cached_hist:
+            return None, 0
+
+        node = root
+        if delta == 0:
+            if cached_player != player:
+                return None, 0
+        else:
+            for q, r, color in cur_hist[len(cached_hist):]:
+                if node.to_move != color:
+                    return None, 0
+                idx = r * COLS + q
+                child = node.children.get(idx)
+                if child is None:
+                    return None, 0
+                node = child
+            if node.to_move != player:
+                return None, 0
+
+        node.parent = None
+        return node, node.visits
+
+    def _store_tree(self, board, player, root):
+        with self._tree_lock:
+            self._cached_root = root
+            self._cached_history = tuple(board.history)
+            self._cached_player = player
+
+    def ponder(self, board, player_to_move, cancel_event, max_seconds=6.0):
+        """在人类思考期间于后台线程预演 MCTS-RAVE 树，人类落子命中后可直接复用数千次先验模拟。"""
+        if player_to_move not in (RED, BLUE) or not board.history:
+            return 0
+        if board.has_won(RED) or board.has_won(BLUE):
+            return 0
+
+        started = time.perf_counter()
+        deadline = started + max(0.05, float(max_seconds))
+        dead = dead_cells(board)
+        ranked = _ranked_candidates(board, player_to_move, self.candidate_limit, dead=dead)
+        if not ranked:
+            return 0
+
+        root_flat, base_empties, base_pos, red_cnt, blue_cnt, last_idx = _board_state_tuple(board)
+        reused, _ = self._try_reuse_subtree(board, player_to_move)
+        root = reused if reused is not None else _RAVENode(player_to_move)
+        _seed_root_node(root, root_flat, ranked)
+
+        # 使用独立 RNG 避免与主线程/其他测试竞争
+        ponder_rng = random.Random(self.rng.getrandbits(32))
+        total_iters = 0
+        while time.perf_counter() < deadline and not cancel_event.is_set():
+            chunk_deadline = min(deadline, time.perf_counter() + 0.08)
+            done = _run_rave_simulations(
+                root, root_flat, base_empties, base_pos,
+                red_cnt, blue_cnt, last_idx,
+                chunk_deadline, ponder_rng,
+                cancel_event=cancel_event,
+                min_iterations=1,
+                stop_on_root_proven=False,
+            )
+            total_iters += done
+            self.last_ponder_iterations = root.visits
+            if done == 0:
+                break
+        self._store_tree(board, player_to_move, root)
+        return total_iters
 
     def _publish_explanation(self, move, tactic, started, ranked=None,
                              stats=None, metadata=None):
@@ -591,7 +902,7 @@ class HybridAI:
             tactic=tactic,
             candidates=tuple(candidate_rows),
             elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
-            search_type="hybrid-mcts-rave",
+            search_type="hybrid-mcts-rave-solver",
             score_type=score_type,
             metadata=dict(metadata or {}),
         )
@@ -630,6 +941,7 @@ class HybridAI:
         if not board.history and board.is_empty(5, 5):
             move = (5, 5)
             tactic = "中心开局"
+            self.reset_tree()
             self._publish_explanation(move, tactic, started)
             return move, tactic
 
@@ -672,7 +984,7 @@ class HybridAI:
                 self._publish_explanation(move, tactic, started, ranked=ranked)
                 return move, tactic
 
-        safety_budget = min(0.035, self.time_limit * 0.22)
+        safety_budget = min(0.032, self.time_limit * 0.20)
         ranked, danger_found, danger_map = _rerank_with_threat_safety(
             board,
             player,
@@ -681,26 +993,45 @@ class HybridAI:
             budget_seconds=safety_budget,
         )
 
-        # 若发现会放任对手双威胁的着法，在存在安全着法时仅在安全集上搜索
         search_ranked = ranked
         if danger_found:
             safe_only = [item for item in ranked if item[1] not in danger_map]
             if safe_only:
                 search_ranked = safe_only
 
-        # 确保 MCTS 至少拥有少量预算且严守单步 deadline
+        if len(search_ranked) == 1:
+            move = search_ranked[0][1]
+            reason = "双威胁规避" if danger_found else "唯一优选"
+            self._publish_explanation(
+                move, reason, started, ranked=search_ranked,
+                metadata={"iterations": 0, "danger_found": danger_found},
+            )
+            return move, reason
+
+        root_flat, base_empties, base_pos, red_cnt, blue_cnt, last_idx = _board_state_tuple(board)
+        reused_root, reused_visits = self._try_reuse_subtree(board, player)
+        root = reused_root if reused_root is not None else _RAVENode(player)
+        _seed_root_node(root, root_flat, search_ranked, danger_map=danger_map)
+
         remaining_deadline = max(time.perf_counter() + 0.01, deadline)
-        move, iterations, stats = _mcts_rave(
-            board,
-            player,
-            search_ranked,
-            remaining_deadline,
-            self.rng,
-            danger_map=danger_map,
+        new_iters = _run_rave_simulations(
+            root, root_flat, base_empties, base_pos,
+            red_cnt, blue_cnt, last_idx,
+            remaining_deadline, self.rng,
             cancel_event=self._cancel_event,
+            min_iterations=8,
+            stop_on_root_proven=True,
         )
+        self._store_tree(board, player, root)
+
+        move, stats = _extract_best_from_root(root)
         if move is not None:
-            reason = f"Hybrid RAVE {iterations}次"
+            total_sims = root.visits
+            proven = root.proven_winner == player
+            if proven:
+                reason = f"RAVE 算杀必胜 {total_sims}次"
+            else:
+                reason = f"Hybrid RAVE {total_sims}次"
             if danger_found:
                 reason += " · 双威胁规避"
             self._publish_explanation(
@@ -710,7 +1041,10 @@ class HybridAI:
                 ranked=search_ranked,
                 stats=stats,
                 metadata={
-                    "iterations": iterations,
+                    "iterations": new_iters,
+                    "total_visits": total_sims,
+                    "reused_visits": reused_visits,
+                    "proven_win": proven,
                     "danger_found": danger_found,
                     "dead_pruned": len(dead),
                 },

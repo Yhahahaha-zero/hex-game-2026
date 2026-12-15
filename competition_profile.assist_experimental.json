@@ -9,7 +9,7 @@
     "memory_mode":  "assist",
     "memory_db":  "artifacts/memory/hex_experience.sqlite3",
     "neural_model_file":  "hex_model_v5.pt",
-    "neural_model_sha256":  "de7ef3b80720ad6b8a8842752d916367cbd7aa2a8a861528d6cbc2e5c436a7de",
+    "neural_model_sha256":  "0139f380bae054c148508283ca8c0dbaca5d0fd2e36f4c16dacf27022ae1c4d6",
     "benchmark_file":  "evaluation/benchmark_results/official_v5_1000.json",
     "tournament_games":  200,
     "tournament_final_games":  1000,
