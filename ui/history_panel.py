@@ -224,13 +224,21 @@ class HistoryPanel:
         max_offset = max(0, total - visible)
         self._scroll_offset = max(0, min(self._scroll_offset, max_offset))
 
+        end = total - self._scroll_offset
+        start = max(0, end - visible)
+        rows = moves_list[start:end]
+
         # 卡片标题栏
         pygame.draw.rect(
             screen, theme.GOLD, (rect.x + 12, rect.y + 11, 4, 15), border_radius=2
         )
         self._text(screen, "落子记录", (rect.x + 22, rect.y + 9),
                    self.body_font, theme.TEXT_CLR)
-        badge = f"第 {game_no} 局 · 共 {total} 手"
+        badge = (
+            f"第 {game_no} 局 · {start + 1}-{end}/{total} 手"
+            if max_offset > 0 else
+            f"第 {game_no} 局 · 共 {total} 手"
+        )
         if self.small_font:
             surf = self.small_font.render(badge, True, theme.DIM_CLR)
             screen.blit(surf, surf.get_rect(topright=(rect.right - 12, rect.y + 10)))
@@ -250,10 +258,6 @@ class HistoryPanel:
             )
             return
 
-        end = total - self._scroll_offset
-        start = max(0, end - visible)
-        rows = moves_list[start:end]
-
         row_y = rect.y + 38
         for index, move in enumerate(rows):
             is_latest = (start + index == total - 1)
@@ -268,7 +272,7 @@ class HistoryPanel:
             move_no = f"{int(move.get('no', 0)):>2}"
             cell = str(move.get("cell", "?"))
             reason = self._fit_text(
-                str(move.get("reason", "")), self.body_font, rect.w - 134
+                str(move.get("reason", "")), self.body_font, rect.w - 124
             )
             self._text(screen, move_no, (rect.x + 14, row_y + 1),
                        self.body_font, theme.DIM_CLR)
@@ -278,12 +282,6 @@ class HistoryPanel:
             self._text(screen, reason, (rect.x + 108, row_y + 1),
                        self.body_font, theme.TEXT_CLR if is_latest else theme.DIM_CLR)
             row_y += 22
-
-        if max_offset > 0:
-            hint = f"{start + 1}-{end}/{total}"
-            if self.small_font:
-                surf = self.small_font.render(hint, True, theme.FAINT_CLR)
-                screen.blit(surf, surf.get_rect(bottomright=(rect.right - 12, rect.bottom - 3)))
 
     def _draw_ai_card(self, screen, explanation, search_stats):
         rect = self.ai_card

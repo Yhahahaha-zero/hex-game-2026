@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """宽屏双栏开始页、顶部竞赛栏、底部快捷栏、复盘横幅与结算覆盖层绘制。"""
 import math
+import os
 import random
 
 import pygame
@@ -25,7 +26,7 @@ def make_confetti(renderer):
     particles = []
     for _ in range(54):
         particles.append((
-            rng.uniform(24, WINDOW_W - 24),
+            rng.uniform(24, BOARD_W - 24),
             rng.uniform(-WINDOW_H * 0.7, -20),
             rng.uniform(-45, 45),
             rng.uniform(95, 210),
@@ -303,22 +304,93 @@ class OverlayRenderer:
             screen.blit(card, (right_x - 8, y - 8 + offset))
             y += card_h + 16
 
-    def draw_win_banner(self):
+    def _draw_overlay_button(self, screen, rect, label, mouse,
+                             *, primary=False, accent=None, font=None):
+        hovered = rect.collidepoint(mouse)
+        font = font or self.game.font_s
+        if primary:
+            base = accent or theme.GOLD_DEEP
+            fill = theme.lerp_color(base, theme.GOLD, 0.22) if hovered else base
+            border = theme.GOLD_DEEP if accent is None else accent
+            text_color = theme.WHITE
+        else:
+            fill = theme.SIDE_BUTTON_HOVER if hovered else theme.SIDE_CARD
+            border = theme.GOLD_DEEP if hovered else theme.CHIP_EDGE
+            text_color = theme.TEXT_CLR
+        theme.rrect(screen, rect, fill, 10)
+        pygame.draw.rect(screen, border, rect, 2 if hovered else 1, border_radius=10)
+        surf = font.render(label, True, text_color)
+        screen.blit(surf, surf.get_rect(center=rect.center))
+
+    def _draw_dismissed_postgame_bar(self, is_match_end=False):
+        """收起终局弹窗后在棋盘顶部安全区（y=68..100）显示的轻巧操作条，不遮挡棋盘与坐标。"""
         game = self.game
         screen = game.screen
-        screen.blit(theme.veil_surface(*screen.get_size(), alpha=196), (0, 0))
+        mouse = game._to_canvas(pygame.mouse.get_pos())
+        game.overlay_buttons = []
+        game.overlay_rect = pygame.Rect(0, 0, 0, 0)
+
+        bar = pygame.Rect(20, 68, BOARD_W - 40, 30)
+        theme.rrect(screen, bar, theme.GOLD_SOFT, 9)
+        pygame.draw.rect(screen, theme.GOLD, bar, 1, border_radius=9)
+
+        p1, p2 = game.match_scores
+        if is_match_end:
+            summary = f"本场已结束 · 最终比分 {p1} : {p2}（按 Esc 可重新展开结算）"
+            primary_label, primary_action = "同模式再来", "rematch"
+        else:
+            who = CNAMES.get(game.winner, "")
+            summary = f"第 {game.game_no} 局已结束 · {who}获胜（正在观摩终局胜路）"
+            primary_label = (
+                "进入第 2 局" if game.game_no < 2 else "查看总结算"
+            )
+            primary_action = "advance"
+
+        self.blit(summary, (bar.x + 14, bar.centery),
+                  game.font_xs, theme.TEXT_CLR, anchor="midleft")
+
+        btn_h = 24
+        btn_y = bar.centery - btn_h // 2
+        right = bar.right - 8
+        specs = (
+            (primary_label, primary_action, 96, True),
+            ("复盘本场", "replay", 82, False),
+            ("展开结算", "show_overlay", 82, False),
+        )
+        for label, action, width, is_primary in specs:
+            rect = pygame.Rect(right - width, btn_y, width, btn_h)
+            game.overlay_buttons.append((rect, action))
+            self._draw_overlay_button(
+                screen, rect, label, mouse,
+                primary=is_primary, font=game.font_xs,
+            )
+            right -= width + 8
+
+    def draw_win_banner(self):
+        game = self.game
+        if game.overlay_dismissed:
+            self._draw_dismissed_postgame_bar(is_match_end=False)
+            return
+
+        screen = game.screen
+        mouse = game._to_canvas(pygame.mouse.get_pos())
+        game.overlay_buttons = []
+
+        # 仅在左侧棋盘区覆盖轻柔遮罩，右侧控制台全程清晰可交互
+        screen.blit(theme.veil_surface(BOARD_W, WINDOW_H, alpha=168), (0, 0))
         elapsed = pygame.time.get_ticks() - (game.win_at or 0)
         self._draw_confetti(elapsed)
 
         winner = game.winner
         accent = game.renderer.main_color(winner)
-        rect = pygame.Rect(0, 0, 520, 310)
-        rect.center = (WINDOW_W // 2, WINDOW_H // 2 - 8)
+        rect = pygame.Rect(0, 0, 520, 366)
+        rect.center = (BOARD_W // 2, WINDOW_H // 2)
+        game.overlay_rect = rect
         panel = theme.panel_surface(rect, accent)
         screen.blit(panel, (rect.x - 14, rect.y - 14))
 
         cx = rect.centerx
-        medal_y = rect.y + 54
+        medal_y = rect.y + 48
         pygame.draw.polygon(screen, accent, [
             (cx - 16, medal_y - 29), (cx - 5, medal_y - 10), (cx - 12, medal_y - 5)
         ])
@@ -329,44 +401,77 @@ class OverlayRenderer:
         pygame.draw.circle(screen, theme.GOLD, (cx, medal_y), 14)
         pygame.draw.polygon(screen, accent, hex_corners(cx, medal_y, 7))
 
-        self.blit(f"第 {game.game_no} 局 · GAME OVER", (cx, rect.y + 88),
+        self.blit(f"第 {game.game_no} / 2 局 · GAME OVER", (cx, rect.y + 82),
                   game.font_xs, theme.GOLD_DEEP, anchor="center")
         self._glow_text(f"{CNAMES[winner]}获胜", game.font_l, accent,
-                        (cx, rect.y + 132))
+                        (cx, rect.y + 124))
         how = "连通了上下红色边界" if winner == RED else "连通了左右蓝色边界"
         who = game.player_label(game.player_of(winner))
-        self.blit(f"{who} · {how}", (cx, rect.y + 174),
+        self.blit(f"{who} · {how}", (cx, rect.y + 164),
                   game.font_s, theme.TEXT_CLR, anchor="center")
-        pygame.draw.line(screen, theme.CHIP_EDGE,
-                         (cx - 160, rect.y + 202), (cx + 160, rect.y + 202))
-        next_tip = (
-            "点击或按空格进入下一局 · 双方交换红蓝"
-            if game.game_no < 2 else
-            "点击或按空格查看本场最终比分"
-        )
-        self.blit(next_tip, (cx, rect.y + 230), game.font_xs,
-                  theme.DIM_CLR, anchor="center")
         p1, p2 = game.match_scores
-        self.blit(f"当前比分  {p1} : {p2}", (cx, rect.y + 266),
-                  game.font_xs, theme.GOLD_DEEP, anchor="center")
+        self.blit(
+            f"当前总比分  {game.player_label(1)}  {p1} : {p2}  {game.player_label(2)}",
+            (cx, rect.y + 194), game.font_xs, theme.GOLD_DEEP, anchor="center",
+        )
+        pygame.draw.line(screen, theme.CHIP_EDGE,
+                         (rect.x + 36, rect.y + 216), (rect.right - 36, rect.y + 216))
+
+        # 显式操作按钮（防误触）
+        inner_x = rect.x + 36
+        inner_w = rect.w - 72
+        primary_rect = pygame.Rect(inner_x, rect.y + 232, inner_w, 44)
+        primary_label = (
+            "进入第 2 局 · 交换红蓝先手 (空格)"
+            if game.game_no < 2 else
+            "查看本场总结算与战报 (空格)"
+        )
+        game.overlay_buttons.append((primary_rect, "advance"))
+        self._draw_overlay_button(
+            screen, primary_rect, primary_label, mouse, primary=True, accent=accent
+        )
+
+        half_w = (inner_w - 14) // 2
+        view_rect = pygame.Rect(inner_x, rect.y + 288, half_w, 40)
+        replay_rect = pygame.Rect(inner_x + half_w + 14, rect.y + 288, half_w, 40)
+        game.overlay_buttons.append((view_rect, "dismiss"))
+        game.overlay_buttons.append((replay_rect, "replay"))
+        self._draw_overlay_button(screen, view_rect, "收起查看棋盘 (Esc)", mouse, font=game.font_xs)
+        self._draw_overlay_button(
+            screen, replay_rect,
+            "复盘第 1 局" if game.game_no < 2 else "复盘本场",
+            mouse, font=game.font_xs,
+        )
+
+        self.blit("点弹窗外空白可收起看胜路 · 右侧工具栏可直接保存/分析",
+                  (cx, rect.bottom - 18), game.font_xs, theme.DIM_CLR, anchor="center")
 
     def draw_match_end(self):
         game = self.game
+        if game.overlay_dismissed:
+            self._draw_dismissed_postgame_bar(is_match_end=True)
+            return
+
         screen = game.screen
-        screen.blit(theme.veil_surface(*screen.get_size(), alpha=202), (0, 0))
-        rect = pygame.Rect(0, 0, 540, 326)
-        rect.center = (WINDOW_W // 2, WINDOW_H // 2 - 8)
+        mouse = game._to_canvas(pygame.mouse.get_pos())
+        game.overlay_buttons = []
+
+        # 仅遮罩左侧棋盘区，右侧控制台全程可交互
+        screen.blit(theme.veil_surface(BOARD_W, WINDOW_H, alpha=176), (0, 0))
+        rect = pygame.Rect(0, 0, 580, 424)
+        rect.center = (BOARD_W // 2, WINDOW_H // 2)
+        game.overlay_rect = rect
         panel = theme.panel_surface(rect, theme.GOLD_DEEP)
         screen.blit(panel, (rect.x - 14, rect.y - 14))
 
         cx = rect.centerx
-        self._glow_text("本场结束", game.font_l, theme.TEXT_CLR,
-                        (cx, rect.y + 60))
+        self._glow_text("本场结束", game.font_l, theme.TEXT_CLR, (cx, rect.y + 48))
+
         p1, p2 = game.match_scores
         name1 = game.player_label(1)
         name2 = game.player_label(2)
         self.blit(f"{name1}   {p1}  :  {p2}   {name2}",
-                  (cx, rect.y + 128), game.font_m,
+                  (cx, rect.y + 102), game.font_m,
                   theme.GOLD_DEEP, anchor="center")
 
         if p1 == p2:
@@ -376,14 +481,89 @@ class OverlayRenderer:
             winner = 1 if p1 > p2 else 2
             verdict = f"{game.player_label(winner)} 本场获胜"
             verdict_color = theme.GOLD_DEEP
-        self.blit(verdict, (cx, rect.y + 180), game.font_m,
+        self.blit(verdict, (cx, rect.y + 138), game.font_s,
                   verdict_color, anchor="center")
+
+        # 两局逐局摘要条
+        summary_parts = []
+        for res in game.engine.results:
+            gno = res["game"]
+            moves_cnt = len(game.engine.game_moves(gno))
+            w_name = CNAMES.get(res["winner_color"], "")
+            summary_parts.append(f"第 {gno} 局：{w_name}胜 ({moves_cnt}手)")
+        if summary_parts:
+            strip = pygame.Rect(rect.x + 32, rect.y + 162, rect.w - 64, 30)
+            theme.rrect(screen, strip, theme.SIDE_ALT, 8)
+            pygame.draw.rect(screen, theme.CHIP_EDGE, strip, 1, border_radius=8)
+            self.blit("   ·   ".join(summary_parts), strip.center,
+                      game.font_xs, theme.DIM_CLR, anchor="center")
+
         pygame.draw.line(screen, theme.CHIP_EDGE,
-                         (cx - 170, rect.y + 216), (cx + 170, rect.y + 216))
-        self.blit("点击或按空格再来一场", (cx, rect.y + 248),
-                  game.font_s, theme.TEXT_CLR, anchor="center")
-        self.blit("Esc 退出", (cx, rect.y + 284),
-                  game.font_xs, theme.DIM_CLR, anchor="center")
+                         (rect.x + 32, rect.y + 206), (rect.right - 32, rect.y + 206))
+
+        # 按钮区：两排 3 列明确功能分区
+        inner_x = rect.x + 32
+        inner_w = rect.w - 64
+        gap = 12
+        col_w = (inner_w - gap * 2) // 3
+
+        row1_y = rect.y + 222
+        row1 = (
+            ("复盘本场", "replay", True),
+            ("导出报告", "export", False),
+            ("保存记录", "save", False),
+        )
+        for idx, (label, action, is_primary) in enumerate(row1):
+            btn = pygame.Rect(inner_x + idx * (col_w + gap), row1_y, col_w, 44)
+            game.overlay_buttons.append((btn, action))
+            self._draw_overlay_button(
+                screen, btn, label, mouse, primary=is_primary, font=game.font_s
+            )
+
+        row2_y = rect.y + 278
+        row2 = (
+            ("查看棋盘 (Esc)", "dismiss", False),
+            ("同模式再来", "rematch", False),
+            ("返回主页", "home", False),
+        )
+        for idx, (label, action, is_primary) in enumerate(row2):
+            btn = pygame.Rect(inner_x + idx * (col_w + gap), row2_y, col_w, 42)
+            game.overlay_buttons.append((btn, action))
+            self._draw_overlay_button(
+                screen, btn, label, mouse, primary=is_primary, font=game.font_xs
+            )
+
+        # 底部就地状态反馈区（含导出后“打开报告目录”快捷按钮）
+        footer_y = rect.y + 338
+        footer_box = pygame.Rect(inner_x, footer_y, inner_w, 42)
+        theme.rrect(screen, footer_box, theme.SIDE_CARD, 10)
+        pygame.draw.rect(screen, theme.CHIP_EDGE, footer_box, 1, border_radius=10)
+
+        has_report = (
+            game.match_report_dir is not None
+            and os.path.isdir(str(game.match_report_dir))
+        )
+        feedback = (
+            game.panel_message
+            or "比赛已完整保留：可随时复盘两局、保存记录或导出战报"
+        )
+        max_text_w = footer_box.w - (132 if has_report else 24)
+        trimmed = feedback
+        while len(trimmed) > 1 and game.font_xs.size(trimmed)[0] > max_text_w:
+            trimmed = trimmed[:-2] + "…"
+        self.blit(trimmed, (footer_box.x + 12, footer_box.centery),
+                  game.font_xs,
+                  theme.GOLD_DEEP if game.panel_message else theme.DIM_CLR,
+                  anchor="midleft")
+        if has_report:
+            open_btn = pygame.Rect(footer_box.right - 114, footer_box.y + 6, 106, 30)
+            game.overlay_buttons.append((open_btn, "open_report_dir"))
+            self._draw_overlay_button(
+                screen, open_btn, "打开报告目录", mouse, font=game.font_xs
+            )
+
+        self.blit("点击弹窗外棋盘空白仅收起弹窗，不会清空本场对局",
+                  (cx, rect.bottom - 20), game.font_xs, theme.DIM_CLR, anchor="center")
 
     def draw_replay_banner(self):
         game = self.game

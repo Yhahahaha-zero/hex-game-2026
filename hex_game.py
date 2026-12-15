@@ -22,7 +22,8 @@ from ai.memory.trace import (
 )
 from game_mode import GameMode
 from game_records import (RecordValidationError, ReplaySession,
-                          latest_record, load_record, save_match_record)
+                          build_match_record, latest_record, load_record,
+                          save_match_record)
 from game_timer import DualGameTimer
 from report_export import capture_screen, export_report_bundle
 from hex_board import BLUE, IllegalMoveError, RED, cell_name
@@ -155,11 +156,15 @@ class HexGame:
         self.last_search_stats = ()
         self.last_ai_explanation = None
         self.mode_buttons = []
+        self.overlay_buttons = []
+        self.overlay_rect = pygame.Rect(0, 0, 0, 0)
+        self.overlay_dismissed = False
         self.panel_message = ""
         self.replay = None
         self.replay_return_state = S_PLAY
         self.last_record_path = latest_record()
         self.last_report_paths = None
+        self.match_report_dir = None
         self.engine = HexEngine("玩家1", "玩家2")
         self.reset_match(show_intro=True)
 
@@ -434,10 +439,15 @@ class HexGame:
         self.last_search_stats = ()
         self.last_ai_explanation = None
         self._pending_memory_trace = None
+        self.overlay_dismissed = False
+        self.overlay_buttons = []
+        self.overlay_rect = pygame.Rect(0, 0, 0, 0)
 
     def reset_match(self, show_intro=False):
         self._finalize_memory_before_replacement()
         self.engine = HexEngine("玩家1", "玩家2")
+        self.match_report_dir = None
+        self.panel_message = ""
         self._reset_transient_state()
         self._sync_engine()
         self.timer.reset()
@@ -464,6 +474,7 @@ class HexGame:
         self.ai = None
         self.ai_status_message = ""
         self.panel_message = ""
+        self.match_report_dir = None
         self.engine = HexEngine("玩家1", "玩家2")
         self._reset_transient_state()
         self._sync_engine()
@@ -611,25 +622,53 @@ class HexGame:
         except Exception as exc:
             self.panel_message = f"保存失败：{exc}"
 
-    def start_replay(self):
-        path = latest_record() or self.last_record_path
-        if path is None:
-            self.panel_message = "暂无 JSON 对局记录"
-            return
+    def start_replay(self, prefer_live=True):
+        """启动复盘：当前对局已有落子时优先直接从内存复盘本场，否则读取最新 JSON 记录。"""
+        document = None
+        source_path = None
+        if prefer_live and self.mode is not None and self.engine.history:
+            try:
+                document = build_match_record(
+                    self.engine,
+                    self.mode,
+                    self._player_labels(),
+                    self.timer,
+                )
+            except Exception as exc:
+                self.panel_message = f"本场复盘构建失败：{exc}"
+                return False
+        else:
+            source_path = latest_record() or self.last_record_path
+            if source_path is None:
+                self.panel_message = "暂无 JSON 对局记录"
+                return False
+            try:
+                document = load_record(source_path)
+            except RecordValidationError as exc:
+                self.panel_message = f"记录异常：{exc}"
+                return False
+            except Exception as exc:
+                self.panel_message = f"复盘失败：{exc}"
+                return False
         try:
-            document = load_record(path)
             self.replay = ReplaySession(document)
             self._cancel_ai_worker()
             self._invalidate_analysis(hide=True)
             self.replay_return_state = self.state
             self.timer.pause()
             self.state = S_REPLAY
-            self.panel_message = self.replay.record_status
-            self.last_record_path = path
+            self.panel_message = (
+                f"本场复盘（共 {len(self.replay.available_games)} 局）"
+                if source_path is None else self.replay.record_status
+            )
+            if source_path is not None:
+                self.last_record_path = source_path
+            return True
         except RecordValidationError as exc:
             self.panel_message = f"记录异常：{exc}"
         except Exception as exc:
             self.panel_message = f"复盘失败：{exc}"
+        return False
 
     def exit_replay(self):
         previous = self.replay_return_state
@@ -679,9 +718,26 @@ class HexGame:
                 screen=self.screen,
                 search_stats=search_stats,
             )
-            self.panel_message = f"报告已导出：{self.last_report_paths['directory'].name}"
+            self.match_report_dir = self.last_report_paths["directory"]
+            self.panel_message = f"报告已导出：{self.match_report_dir.name}"
         except Exception as exc:
             self.panel_message = f"报告导出失败：{exc}"
+
+    def open_report_dir(self):
+        target = self.match_report_dir
+        if target is None and self.last_report_paths:
+            target = self.last_report_paths.get("directory")
+        if target is None or not os.path.isdir(str(target)):
+            self.panel_message = "暂无可打开的报告目录"
+            return False
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(target))
+            self.panel_message = f"已打开报告目录：{target.name}"
+            return True
+        except Exception as exc:
+            self.panel_message = f"打开目录失败：{exc}"
+            return False
 
     def save_screenshot(self):
         try:
@@ -734,10 +790,8 @@ class HexGame:
         elif self.state == S_REPLAY:
             if pos[0] < BOARD_W:
                 self.replay_next()
-        elif self.state == S_WIN:
-            self.advance_match()
-        elif self.state == S_MATCH_END:
-            self.reset_match()
+        elif self.state in (S_WIN, S_MATCH_END):
+            self._handle_overlay_click(pos)
         elif self.state == S_PLAY:
             if not self.is_human_turn():
                 return
@@ -745,6 +799,40 @@ class HexGame:
             if cell is None or not self.board.is_empty(*cell):
                 return
             self.apply_move(*cell)
+
+    def _handle_overlay_click(self, pos):
+        """处理终局弹窗与顶部观盘条的显式按钮点击；点弹窗外空白仅收起弹窗不重置对局。"""
+        for rect, action in self.overlay_buttons:
+            if rect.collidepoint(pos):
+                self._run_overlay_action(action)
+                return
+        if (not self.overlay_dismissed
+                and pos[0] < BOARD_W
+                and self.overlay_rect.width > 0
+                and not self.overlay_rect.collidepoint(pos)):
+            self.overlay_dismissed = True
+            self.sound.play("tick")
+
+    def _run_overlay_action(self, action):
+        self.sound.play("click")
+        if action == "advance":
+            self.advance_match()
+        elif action == "dismiss":
+            self.overlay_dismissed = True
+        elif action == "show_overlay":
+            self.overlay_dismissed = False
+        elif action == "replay":
+            self.start_replay(prefer_live=True)
+        elif action == "save":
+            self.save_record()
+        elif action == "export":
+            self.export_report()
+        elif action == "open_report_dir":
+            self.open_report_dir()
+        elif action == "rematch":
+            self.reset_match(show_intro=False)
+        elif action == "home":
+            self.reset_match(show_intro=True)
 
     def on_space(self):
         if self.state == S_START:
@@ -754,7 +842,8 @@ class HexGame:
         elif self.state == S_WIN:
             self.advance_match()
         elif self.state == S_MATCH_END:
-            self.reset_match()
+            if self.overlay_dismissed:
+                self.overlay_dismissed = False
         elif self.state == S_PLAY and self.mode == GameMode.AI_VS_AI:
             self.paused = not self.paused
             if self.paused:
@@ -852,6 +941,7 @@ class HexGame:
             )
             self.timer.stop()
             self.state = S_WIN
+            self.overlay_dismissed = False
             self.win_at = now
             self.confetti = make_confetti(self.renderer)
             self.sound.play("win")
@@ -995,7 +1085,9 @@ class HexGame:
                     if event.key == pygame.K_ESCAPE:
                         if self.state == S_REPLAY:
                             self.exit_replay()
-                        else:
+                        elif self.state in (S_WIN, S_MATCH_END):
+                            self.overlay_dismissed = not self.overlay_dismissed
+                        elif self.state == S_START:
                             self.quit()
                     elif ctrl and event.key == pygame.K_z:
                         self.undo_move()

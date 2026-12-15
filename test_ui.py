@@ -350,5 +350,50 @@ class UITest(unittest.TestCase):
             game.draw()
             self.assertGreaterEqual(spy.call_count, 1)
 
+    def test_match_end_click_outside_dismisses_without_reset_and_live_replay_works(self):
+        import hex_game as hg
+
+        game = hg.HexGame()
+        game.start_mode(GameMode.HUMAN_VS_HUMAN)
+        # 完成第 1 局与第 2 局
+        for _ in range(2):
+            for row in range(11):
+                game.apply_move(0, row)
+                if row < 10:
+                    game.apply_move(10, row)
+            game.advance_match()
+        self.assertEqual(game.state, hg.S_MATCH_END)
+        game.draw()
+        self.assertFalse(game.overlay_dismissed)
+        self.assertGreaterEqual(len(game.overlay_buttons), 6)
+
+        # 点击弹窗外棋盘空白：仅收起弹窗看胜路，绝不清空重置对局
+        game.on_click((10, 10))
+        self.assertEqual(game.state, hg.S_MATCH_END)
+        self.assertTrue(game.overlay_dismissed)
+        game.draw()
+
+        # 按空格在 S_MATCH_END 不应误清空对局，而是重新展开总结算
+        game.on_space()
+        self.assertEqual(game.state, hg.S_MATCH_END)
+        self.assertFalse(game.overlay_dismissed)
+        game.draw()
+
+        # 即使未手动保存 JSON，也可直接从内存复盘本场两局并无损返回 S_MATCH_END
+        self.assertTrue(game.start_replay())
+        self.assertEqual(game.state, hg.S_REPLAY)
+        self.assertEqual(game.replay.available_games, (1, 2))
+        game.exit_replay()
+        self.assertEqual(game.state, hg.S_MATCH_END)
+
+        # 点“同模式再来”保持当前模式重开，点“返回主页”回到 S_START
+        game._run_overlay_action("rematch")
+        self.assertEqual(game.state, hg.S_PLAY)
+        self.assertEqual(game.mode, GameMode.HUMAN_VS_HUMAN)
+        self.assertEqual(game.game_no, 1)
+
+        game._run_overlay_action("home")
+        self.assertEqual(game.state, hg.S_START)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
