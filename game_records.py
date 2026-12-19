@@ -61,7 +61,8 @@ def refresh_record_integrity(document):
     return document
 
 
-def build_match_record(engine, mode, player_labels, timer=None):
+def build_match_record(engine, mode, player_labels, timer=None,
+                       game_timers=None, ai_metadata=None):
     """Serialize HexEngine state into the versioned record schema."""
     games = []
     for game_no in range(1, engine.game_no + 1):
@@ -97,6 +98,13 @@ def build_match_record(engine, mode, player_labels, timer=None):
         "timers_seconds": timer.snapshot() if timer else {},
         "games": games,
     }
+    if game_timers:
+        document["game_timers_seconds"] = {
+            str(g): {str(k): round(float(v), 3) for k, v in snap.items()}
+            for g, snap in sorted(game_timers.items())
+        }
+    if ai_metadata:
+        document["ai_metadata"] = dict(ai_metadata)
     return refresh_record_integrity(document)
 
 
@@ -120,9 +128,13 @@ def _atomic_write_json(path, document):
     return path
 
 
-def save_match_record(engine, mode, player_labels, timer=None, path=None):
+def save_match_record(engine, mode, player_labels, timer=None, path=None,
+                      game_timers=None, ai_metadata=None):
     """Validate, encode and atomically save a match record."""
-    document = build_match_record(engine, mode, player_labels, timer)
+    document = build_match_record(
+        engine, mode, player_labels, timer,
+        game_timers=game_timers, ai_metadata=ai_metadata,
+    )
     validate_match_record(document, verify_hash=True)
     if path is None:
         RECORD_DIR.mkdir(parents=True, exist_ok=True)
@@ -344,6 +356,16 @@ def validate_match_record(document, verify_hash=True):
     _require(isinstance(timers, dict), "timers_seconds 必须是对象")
     _require(all(_is_number(value) and value >= 0 for value in timers.values()),
              "timers_seconds 包含非法耗时")
+    game_timers = document.get("game_timers_seconds")
+    if game_timers is not None:
+        _require(isinstance(game_timers, dict), "game_timers_seconds 必须是对象")
+        for snap in game_timers.values():
+            _require(isinstance(snap, dict), "game_timers_seconds 条目必须是对象")
+            _require(all(_is_number(v) and v >= 0 for v in snap.values()),
+                     "game_timers_seconds 包含非法耗时")
+    ai_meta = document.get("ai_metadata")
+    if ai_meta is not None:
+        _require(isinstance(ai_meta, dict), "ai_metadata 必须是对象")
     return True
 
 

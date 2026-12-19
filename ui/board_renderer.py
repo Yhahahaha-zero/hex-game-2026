@@ -408,7 +408,7 @@ class BoardRenderer:
         label = (
             f"{cell_name(*target_cell)} 已有棋子"
             if occupied else
-            f"录入 {cell_name(*target_cell)} · Enter"
+            f"落子 {cell_name(*target_cell)} · Enter"
         )
         text_surf = self.font_s.render(label, True, theme.WHITE if occupied else theme.TEXT_CLR)
         pad_x, pad_y = 10, 4

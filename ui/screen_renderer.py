@@ -68,12 +68,28 @@ class OverlayRenderer:
         pygame.draw.rect(screen, theme.BAR, (0, 0, BOARD_W, 64))
         pygame.draw.line(screen, theme.BAR_LINE, (0, 63), (BOARD_W, 63), 2)
 
-        # 左区：局号徽章 + 模式/先手说明
+        # 左区：局号徽章 + 对局中快捷“主页/重开”按钮 + 模式/先手说明
         badge_rect = pygame.Rect(18, 12, 86, 26)
         theme.rrect(screen, badge_rect, theme.GOLD_SOFT, 8)
         pygame.draw.rect(screen, theme.GOLD, badge_rect, 1, border_radius=8)
         self.blit(f"第 {self.game.game_no}/2 局", badge_rect.center,
                   self.game.font_xs, theme.GOLD_DEEP, anchor="center")
+
+        self.game.top_buttons = []
+        if self.game.state == self.game.S_PLAY:
+            mouse = self.game._to_canvas(pygame.mouse.get_pos())
+            for rect, label, action in (
+                (pygame.Rect(112, 12, 54, 26), "主页", "home"),
+                (pygame.Rect(172, 12, 54, 26), "重开", "rematch"),
+            ):
+                self.game.top_buttons.append((rect, action))
+                hovered = rect.collidepoint(mouse)
+                fill = theme.SIDE_BUTTON_HOVER if hovered else theme.PANEL
+                border = theme.GOLD_DEEP if hovered else theme.CHIP_EDGE
+                theme.rrect(screen, rect, fill, 7)
+                pygame.draw.rect(screen, border, rect, 1, border_radius=7)
+                self.blit(label, rect.center, self.game.font_xs,
+                          theme.TEXT_CLR, anchor="center")
 
         mode_text = self.game.mode.label if self.game.mode else "未选择"
         red_name = self.game.player_label(self.game.red_player)
@@ -114,10 +130,7 @@ class OverlayRenderer:
         else:
             owner = self.game.player_label(self.game.player_of(color))
             if self.game.is_human_turn():
-                if self.game.mode in (GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI):
-                    text = f"{CNAMES[color]} · 请录入对方落子"
-                else:
-                    text = f"{CNAMES[color]} · {owner} 行棋"
+                text = f"{CNAMES[color]} · {owner} 行棋"
             elif "AI" in owner:
                 text = f"{CNAMES[color]} · {owner} 思考中"
             else:
@@ -141,17 +154,17 @@ class OverlayRenderer:
         pygame.draw.line(screen, theme.BAR_LINE, (0, top), (BOARD_W, top), 1)
         cy = top + 22
 
-        is_practical_ai = self.game.mode in (
+        is_vs_ai = self.game.mode in (
             GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
         )
         coord_input = getattr(self.game, "coord_input", "")
         coord_error = getattr(self.game, "coord_error", "")
 
-        # 优先展示键盘直录坐标条（防止比赛误触）
+        # 优先展示键盘输入坐标条
         if not replay_mode and self.game.state == self.game.S_PLAY and (coord_input or coord_error):
             preview = self.game.preview_coord_cell()
             if coord_error and not coord_input:
-                note = f"录入提示：{coord_error}"
+                note = f"输入提示：{coord_error}"
                 pill_bg = (252, 232, 228)
                 pill_border = (196, 56, 48)
                 text_clr = (156, 36, 32)
@@ -164,8 +177,7 @@ class OverlayRenderer:
                         state_tag = " · 已有棋子"
                 elif coord_error:
                     state_tag = f"  ({coord_error})"
-                who = "对方坐标" if is_practical_ai else "落子坐标"
-                note = f"键盘录入{who}：{coord_input}_{state_tag}"
+                note = f"输入落子坐标：{coord_input}_{state_tag}"
                 bad = (preview is not None and not self.game.board.is_empty(*preview)) or bool(coord_error)
                 pill_bg = (252, 232, 228) if bad else theme.GOLD_SOFT
                 pill_border = (196, 56, 48) if bad else theme.GOLD_DEEP
@@ -197,20 +209,19 @@ class OverlayRenderer:
             cname = cell_name(q, r)
             ai_moved = (
                 not replay_mode
-                and is_practical_ai
+                and is_vs_ai
                 and not self.game.is_human_color(color)
             )
             if ai_moved:
                 ai_rec = getattr(self.game, "last_ai_move", None)
                 ms_tag = f" · {ai_rec[4]:.0f}ms" if ai_rec and ai_rec[:3] == (q, r, color) else ""
-                note = f"我方({CNAMES[color][:1]})落子 {cname}（{r + 1}行{chr(65 + q)}列）{ms_tag}"
+                note = f"AI({CNAMES[color][:1]})落子 {cname}（{r + 1}行{chr(65 + q)}列）{ms_tag}"
                 pill_bg = theme.GOLD_SOFT
                 pill_border = accent
                 border_w = 2
             else:
-                prefix = "对方" if (not replay_mode and is_practical_ai) else "上一手"
-                note = f"{prefix} {CNAMES[color]} · {cname}"
-                if reason and reason != "手动录入":
+                note = f"上一手 {CNAMES[color]} · {cname}"
+                if reason:
                     note += f" · {str(reason)[:18]}"
                 pill_bg = theme.PANEL
                 pill_border = theme.CHIP_EDGE
@@ -223,22 +234,18 @@ class OverlayRenderer:
             pygame.draw.circle(screen, self.game.renderer.CD[color], (pill.x + 15, cy), 5, 1)
             screen.blit(surf, surf.get_rect(midleft=(pill.x + 27, cy)))
         else:
-            if replay_mode:
-                prompt = "复盘起点 · 按 → 或空格步进"
-            elif is_practical_ai:
-                prompt = "点击棋盘或直接输入坐标（如 6F + Enter）录入对方落子"
-            else:
-                prompt = "红方先行，点击空位或直接输入坐标（如 6F + Enter）"
+            prompt = (
+                "复盘起点 · 按 → 或空格步进"
+                if replay_mode else
+                "红方先行，点击空位或直接输入坐标（如 6F + Enter）"
+            )
             self.blit(prompt, (20, cy), self.game.font_xs,
                       theme.DIM_CLR, anchor="midleft")
 
         shortcuts = (
             "← → 步进 · Tab 切局 · Esc 退出复盘"
-            if replay_mode else (
-                "直敲坐标(如 6F+Enter)录入 · Ctrl+Z 撤回 · C 配色"
-                if is_practical_ai else
-                "C 配色 · Ctrl+Z 悔棋 · Ctrl+S 保存 · F5 复盘 · F6 分析"
-            )
+            if replay_mode else
+            "输坐标(6F+Enter) · Ctrl+Z 悔棋 · C 配色 · F5 复盘 · F6 分析"
         )
         self.blit(shortcuts, (BOARD_W - 18, cy),
                   self.game.font_xs, theme.DIM_CLR, anchor="midright")

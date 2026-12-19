@@ -33,27 +33,27 @@ def load_selected_model(manifest_path=None):
     """Load and validate the single deployment-model manifest."""
     manifest_path = Path(manifest_path or SELECTED_MODEL_MANIFEST)
     if not manifest_path.is_file():
-        raise FileNotFoundError(f"?????????: {manifest_path}")
+        raise FileNotFoundError(f"未找到模型清单文件: {manifest_path}")
     document = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if document.get("schema_version") != 1:
-        raise ValueError(f"???? selected_model schema: {document.get('schema_version')!r}")
+        raise ValueError(f"不支持的 selected_model schema: {document.get('schema_version')!r}")
     model_file = document.get("model_file")
     if not isinstance(model_file, str) or not model_file:
-        raise ValueError("selected_model ?? model_file")
+        raise ValueError("selected_model 缺少 model_file")
     relative = Path(model_file)
     if relative.is_absolute() or ".." in relative.parts:
-        raise ValueError(f"selected_model ??????: {model_file!r}")
+        raise ValueError(f"selected_model 模型路径非法: {model_file!r}")
     model_path = (manifest_path.parent / relative).resolve()
     if not model_path.is_file():
-        raise FileNotFoundError(f"???????: {model_path}")
+        raise FileNotFoundError(f"模型文件不存在: {model_path}")
     expected_hash = str(document.get("sha256", "")).lower()
     if not expected_hash or file_sha256(model_path) != expected_hash:
-        raise RuntimeError(f"???? SHA256 ????: {model_path}")
+        raise RuntimeError(f"模型文件 SHA256 校验失败: {model_path}")
     if document.get("model_version") not in (None, "", MODEL_VERSION):
-        raise ValueError(f"selected_model ???????: {document.get('model_version')!r}")
+        raise ValueError(f"selected_model 模型版本不匹配: {document.get('model_version')!r}")
     if document.get("encoding_version") not in (None, "", ENCODING_VERSION):
         raise ValueError(
-            f"selected_model ???????: {document.get('encoding_version')!r}"
+            f"selected_model 编码版本不匹配: {document.get('encoding_version')!r}"
         )
     return model_path, document
 
@@ -94,7 +94,7 @@ class NeuralMCTSAI:
                  c_puct=1.5, time_limit_ms=200, seed=None):
         self.model_path, self.model_selection = resolve_model_path(model_path)
         if not self.model_path.is_file():
-            raise FileNotFoundError(f"??????????{self.model_path}")
+            raise FileNotFoundError(f"模型文件不存在：{self.model_path}")
 
         try:
             import torch
@@ -187,7 +187,7 @@ class NeuralMCTSAI:
         """MCTS 每步创建新树，不保留跨局状态。"""
 
     def set_progress_callback(self, callback):
-        """??? AIWorker ????????????"""
+        """供 UI AIWorker 订阅搜索进度回调。"""
         self.progress_callback = callback
 
     def _report_progress(self, progress):

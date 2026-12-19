@@ -8,10 +8,38 @@ if not exist "hex_game.py" (
     exit /b 1
 )
 
-rem Find a Python interpreter that can run pygame or pip.
-rem A py.exe launcher may exist without any registered Python installation.
+rem Find the strongest usable Python interpreter:
+rem 1) Prefer an interpreter with BOTH pygame and torch (enables HexNetV5 root prior + C11 MCTS).
+rem 2) Otherwise fall back to .venv or system Python with pygame/pip (pure C11 MCTS).
 set "PYTHON_EXE="
 set "PYTHON_ARGS="
+if exist ".venv\Scripts\python.exe" (
+    "%CD%\.venv\Scripts\python.exe" -c "import pygame, torch" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+)
+
+for /f "delims=" %%P in ('where py 2^>nul') do (
+    "%%~P" -3 -c "import pygame, torch" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%%~P"
+        set "PYTHON_ARGS=-3"
+        goto :python_found
+    )
+)
+
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    "%%~P" -c "import pygame, torch" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%%~P"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+)
+
 if exist ".venv\Scripts\python.exe" (
     "%CD%\.venv\Scripts\python.exe" -c "import pygame" >nul 2>nul
     if not errorlevel 1 (

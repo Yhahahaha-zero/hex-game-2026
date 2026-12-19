@@ -47,7 +47,7 @@ class ReplaySample:
 
 
 class ReplayBuffer:
-    """?????????????????"""
+    """用于存储最近对局训练样本的定长循环缓冲区。"""
 
     def __init__(self, capacity):
         if capacity <= 0:
@@ -351,11 +351,11 @@ def write_best_json(path, metadata):
 
 def train(args):
     if args.games <= 0 or args.save_interval <= 0:
-        raise ValueError("games ? save_interval ????0")
+        raise ValueError("games 和 save_interval 必须大于 0")
     if args.eval_games <= 0 or args.eval_games % 2:
-        raise ValueError("eval_games ?????0???")
+        raise ValueError("eval_games 必须为大于 0 的偶数")
     if args.replay_size <= 0 or args.batch_size <= 0:
-        raise ValueError("replay_size ? batch_size ????0")
+        raise ValueError("replay_size 和 batch_size 必须大于 0")
     set_training_seed(args.seed)
     device = args.device
     if device == "auto":
@@ -364,9 +364,9 @@ def train(args):
     completed_before = 0
     if args.resume:
         completed_before = load_resume(model, args.resume, device)
-        print(f"? {args.resume} ?????? {completed_before} ?")
+        print(f"从 {args.resume} 恢复训练，已完成 {completed_before} 局")
     if args.games <= completed_before:
-        raise ValueError("--games ???? checkpoint ???????")
+        raise ValueError("--games 必须大于 checkpoint 已完成的局数")
     model.train()
     optimizer = Adam(model.parameters(), lr=args.lr)
     replay = ReplayBuffer(args.replay_size)
@@ -404,7 +404,7 @@ def train(args):
             "best_win_rate": round(best_rate, 6), "is_best": 1,
             "loss": 0, "policy_loss": 0, "value_loss": 0,
         })
-        print(f"?????? {args.eval_opponent} ?? {best_rate:.2%}")
+        print(f"基线评测：对阵 {args.eval_opponent} 胜率 {best_rate:.2%}")
 
     for session_game in range(1, session_games + 1):
         loss, policy_loss, value_loss, moves, winner = train_one_game(
@@ -461,7 +461,7 @@ def train(args):
                 "policy_loss": round(total_policy / session_game, 6),
                 "value_loss": round(total_value / session_game, 6),
             })
-            print(f"?? {completed} ???? {metrics['win_rate']:.2%} | ?? {best_rate:.2%}")
+            print(f"评测 {completed} 局：胜率 {metrics['win_rate']:.2%} | 最佳 {best_rate:.2%}")
             if completed % args.save_interval == 0 or session_game == session_games:
                 latest_metadata = make_metadata(
                     args, completed, device, started, metrics
@@ -472,10 +472,10 @@ def train(args):
 
         if session_game % 10 == 0:
             print(
-                f"? {completed:04d}/{args.games} ? | "
+                f"第 {completed:04d}/{args.games} 局 | "
                 f"RED {red_wins} | BLUE {blue_wins} | "
                 f"Loss {total_loss / session_game:.4f} | "
-                f"???? {total_moves / session_game:.1f} | "
+                f"平均手数 {total_moves / session_game:.1f} | "
                 f"Replay {len(replay)}"
             )
 
@@ -488,9 +488,9 @@ def train(args):
         write_best_json(args.best_json, best_metadata)
         promote_checkpoint(args.latest_output, args.best_output, best_metadata)
     promote_checkpoint(args.best_output, args.output, best_metadata)
-    print(f"??????????????{args.output}")
-    print(f"????????{args.latest_output}")
-    print(f"???????{best_rate:.2%}")
+    print(f"训练完成，最佳模型已晋级至：{args.output}")
+    print(f"最新权重已保存至：{args.latest_output}")
+    print(f"最佳评估胜率：{best_rate:.2%}")
     return best_rate
 
 

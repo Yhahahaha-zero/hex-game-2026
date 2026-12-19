@@ -178,6 +178,51 @@ class HybridAITest(unittest.TestCase):
             self.assertTrue(board.is_empty(*move))
             self.assertIsInstance(reason, str)
             self.assertIn("neural_prior_used", ai.last_explanation.metadata)
+            ai.close()
+
+    def test_native_c11_engine_high_throughput_and_python_fallback(self):
+        import time
+        from ai.native_mcts import is_native_available
+
+        board = HexBoard()
+        board.place(5, 5, RED)
+        board.place(6, 3, BLUE)
+        board.place(4, 5, RED)
+        board.place(5, 4, BLUE)
+        before_grid = [row[:] for row in board.grid]
+
+        py_ai = HybridAI(time_limit=0.10, seed=17, use_native=False, use_neural_prior=False)
+        mv_py, rsn_py = py_ai.choose_move(board, RED)
+        self.assertTrue(board.is_empty(*mv_py))
+        self.assertIn("RAVE", rsn_py)
+        self.assertEqual(board.grid, before_grid)
+
+        if is_native_available():
+            c_ai = HybridAI(time_limit=0.12, seed=17, use_native=True, use_neural_prior=False)
+            self.assertTrue(c_ai.using_native)
+            t0 = time.perf_counter()
+            mv_c, rsn_c = c_ai.choose_move(board, RED)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(board.is_empty(*mv_c))
+            self.assertIn("RAVE", rsn_c)
+            self.assertEqual(c_ai.last_explanation.metadata.get("engine"), "native-c11")
+            self.assertGreater(c_ai.last_explanation.metadata.get("iterations", 0), 3000)
+            self.assertLess(elapsed_ms, 350.0)
+            self.assertEqual(board.grid, before_grid)
+            c_ai.close()
+
+    def test_vc_pairing_win_triggers_directly(self):
+        board = HexBoard()
+        # 放足 10 枚棋子触发 VC 必胜检查：红方沿 (-1,+2) 已有 (5,1),(4,3),(3,5),(2,7)，再落 (1,9) 即建立严格配对必胜
+        for cell in ((5, 1), (4, 3), (3, 5), (2, 7)):
+            board.place(*cell, RED)
+        for cell in ((9, 0), (10, 0), (9, 1), (10, 1), (9, 2), (10, 2)):
+            board.place(*cell, BLUE)
+        ai = HybridAI(time_limit=0.12, seed=29, use_neural_prior=False)
+        move, reason = ai.choose_move(board, RED)
+        self.assertEqual(reason, "虚连接必胜")
+        self.assertTrue(board.is_empty(*move))
+        ai.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

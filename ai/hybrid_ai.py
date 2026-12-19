@@ -9,14 +9,18 @@ from ai.evaluation import (clone_board, connection_cost, evaluate_position,
                            score_moves, shortest_path_cells,
                            two_distance_potentials)
 from ai.explanation import AIExplanation
+from ai.native_mcts import (NativeMCTSEngine, NativeSearchConfig,
+                            is_native_available)
 from ai.tactics import (BRIDGE_PATTERNS, block_multiple_threats,
                         boundary_bridge_bonus, bridge_extension_cells,
                         bridge_mustplay_cells, bridge_score_map,
                         critical_cut_cells, dead_cells,
                         edge3_bridge_mustplay_cells,
                         edge_bridge_mustplay_cells, find_double_threat_moves,
+                        find_vc_winning_move,
                         ladder_tactical_cells,
                         opponent_double_threat_replies, opponent_threats,
+                        pairing_defense_cells,
                         shortest_path_key_weights)
 from hex_ai import winning_moves
 from hex_board import BLUE, COLS, DIRS, EMPTY, NEIGHBOR_TABLE, RED, ROWS
@@ -286,10 +290,12 @@ def _ranked_candidates(board, player, limit=26, dead=None, neural_probs=None):
     )
     my_edge3 = edge3_bridge_mustplay_cells(board, player)
     ladder_boost, ladder_penalty = ladder_tactical_cells(board, player)
+    vc_def = pairing_defense_cells(board, player) if move_count >= 12 else set()
     candidates.update(my_mustplay)
     candidates.update(opp_mustplay)
     candidates.update(my_edge3)
     candidates.update(ladder_boost)
+    candidates.update(vc_def)
 
     if neural_probs:
         top_neural = sorted(
@@ -355,6 +361,8 @@ def _ranked_candidates(board, player, limit=26, dead=None, neural_probs=None):
             s += 6.0
         elif move in ladder_penalty and move not in my_mustplay:
             s -= 5.5
+        if move in vc_def:
+            s += 3.5
         if move in my_ext:
             s += 1.5
         s += boundary_bridge_bonus(board, q, r, player) * 1.4
@@ -379,7 +387,7 @@ def _ranked_candidates(board, player, limit=26, dead=None, neural_probs=None):
         prelim.append((s, move))
 
     prelim.sort(key=lambda item: (-item[0], item[1][0], item[1][1]))
-    top_for_dist = [move for _, move in prelim[:max(limit, 24)]]
+    top_for_dist = [move for _, move in prelim[:min(max(limit, 24), 28)]]
     distance_scores = score_moves(board, player, top_for_dist)
     cut_alerts = (
         critical_cut_cells(board, player, top_for_dist[:10], limit=8)
@@ -621,6 +629,44 @@ def _widen_node(node):
     return child
 
 
+def _build_root_prior_arrays(ranked_candidates, danger_map=None, neural_probs=None):
+    """生成供 C 核心 MCTS 与 Python 核心共用的候选着法、胜率先验与归一化概率数组。"""
+    danger_map = danger_map or {}
+    neural_probs = neural_probs or {}
+    cand_moves = []
+    cand_priors = []
+    cand_probs = []
+    if not ranked_candidates:
+        return cand_moves, cand_priors, cand_probs
+
+    scores = [score for score, _ in ranked_candidates]
+    s_min, s_max = min(scores), max(scores)
+    span = max(1e-6, s_max - s_min)
+    max_np = max((neural_probs.get(m, 0.0) for _, m in ranked_candidates), default=0.0)
+    raw_weights = []
+    for score, move in ranked_candidates:
+        norm = (score - s_min) / span if s_max > s_min else 0.5
+        if move in danger_map:
+            prior_prob = 0.05
+            weight = 0.01
+        else:
+            heur_p = 0.35 + 0.37 * norm
+            if max_np > 1e-6:
+                nn_norm = neural_probs.get(move, 0.0) / max_np
+                prior_prob = 0.70 * heur_p + 0.30 * (0.35 + 0.42 * nn_norm)
+                weight = 0.55 * (0.15 + norm) + 0.45 * (0.05 + nn_norm)
+            else:
+                prior_prob = heur_p
+                weight = 0.15 + norm
+        cand_moves.append(move)
+        cand_priors.append(prior_prob)
+        raw_weights.append(weight)
+
+    w_sum = sum(raw_weights) or 1.0
+    cand_probs = [w / w_sum for w in raw_weights]
+    return cand_moves, cand_priors, cand_probs
+
+
 def _seed_root_node(root, root_flat, ranked_candidates, danger_map=None,
                     neural_probs=None):
     """在新建或复用的根节点上补充并校准启发式 + 神经网络混合先验。"""
@@ -845,13 +891,22 @@ class HybridAI:
     name = "HybridAI"
     time_limit_ms = 200
 
-    def __init__(self, time_limit=0.20, seed=None, candidate_limit=26,
-                 use_neural_prior=True):
+    def __init__(self, time_limit=0.20, seed=None, candidate_limit=52,
+                 use_neural_prior=True, use_native=True, native_config=None,
+                 use_vc_win=True):
         self.time_limit = max(0.08, float(time_limit))
         self.time_limit_ms = int(self.time_limit * 1000)
         self.candidate_limit = max(20, int(candidate_limit))
         self.seed = seed
         self.use_neural_prior = bool(use_neural_prior)
+        self.use_vc_win = bool(use_vc_win)
+        self.native_config = native_config or NativeSearchConfig()
+        self._native = None
+        if use_native and is_native_available():
+            try:
+                self._native = NativeMCTSEngine(seed=seed)
+            except Exception:
+                self._native = None
         if self.use_neural_prior:
             _get_neural_prior_model()
         self.rng = random.Random(seed)
@@ -866,8 +921,20 @@ class HybridAI:
         self._cached_player = None
         self.last_ponder_iterations = 0
 
+    @property
+    def using_native(self):
+        return self._native is not None
+
+    def close(self):
+        if self._native is not None:
+            self._native.close()
+            self._native = None
+
     def set_seed(self, seed):
+        self.seed = seed
         self.rng.seed(seed)
+        if self._native is not None:
+            self._native.set_seed(seed)
 
     def set_cancel_event(self, cancel_event):
         self._cancel_event = cancel_event
@@ -879,6 +946,8 @@ class HybridAI:
             self._cached_history = ()
             self._cached_player = None
             self.last_ponder_iterations = 0
+        if self._native is not None:
+            self._native.reset_tree()
 
     def _try_reuse_subtree(self, board, player):
         """若当前棋盘是上次搜索/预思考根节点的同局面或 1~2 步后继，直接复用对应子树。"""
@@ -941,6 +1010,26 @@ class HybridAI:
         )
         if not ranked:
             return 0
+
+        if self._native is not None:
+            cand_moves, cand_priors, cand_probs = _build_root_prior_arrays(
+                ranked, neural_probs=neural_probs
+            )
+            _, _, meta = self._native.search(
+                board,
+                player_to_move,
+                cand_moves,
+                cand_priors,
+                cand_probs=cand_probs,
+                restrict_to_cands=False,
+                time_limit_sec=max(0.05, float(max_seconds)),
+                config=self.native_config,
+                cancel_event=cancel_event,
+                stop_on_root_proven=False,
+                min_iterations=1,
+            )
+            self.last_ponder_iterations = int(meta.get("total_visits", 0))
+            return int(meta.get("iterations", 0))
 
         root_flat, base_empties, base_pos, red_cnt, blue_cnt, last_idx = _board_state_tuple(board)
         reused, _ = self._try_reuse_subtree(board, player_to_move)
@@ -1099,7 +1188,23 @@ class HybridAI:
                 self._publish_explanation(move, tactic, started, ranked=ranked)
                 return move, tactic
 
-        safety_budget = min(0.032, self.time_limit * 0.20)
+        if self.use_vc_win and len(board.history) >= 10:
+            vc_move = find_vc_winning_move(
+                board, player, candidates=candidates[:16], max_checks=16
+            )
+            if vc_move is not None:
+                tactic = "虚连接必胜"
+                self._publish_explanation(
+                    vc_move, tactic, started, ranked=ranked,
+                    metadata={"proven_win": True, "engine": "vc-pairing"},
+                )
+                return vc_move, tactic
+
+        safety_budget = (
+            min(0.018, self.time_limit * 0.12)
+            if self._native is not None else
+            min(0.032, self.time_limit * 0.20)
+        )
         ranked, danger_found, danger_map = _rerank_with_threat_safety(
             board,
             player,
@@ -1122,6 +1227,54 @@ class HybridAI:
                 metadata={"iterations": 0, "danger_found": danger_found},
             )
             return move, reason
+
+        if self._native is not None:
+            cand_moves, cand_priors, cand_probs = _build_root_prior_arrays(
+                search_ranked, danger_map=danger_map, neural_probs=neural_probs
+            )
+            remaining_sec = max(0.010, deadline - time.perf_counter())
+            move, stats, meta = self._native.search(
+                board,
+                player,
+                cand_moves,
+                cand_priors,
+                cand_probs=cand_probs,
+                restrict_to_cands=bool(danger_found),
+                time_limit_sec=remaining_sec,
+                config=self.native_config,
+                cancel_event=self._cancel_event,
+                stop_on_root_proven=True,
+                min_iterations=self.native_config.min_iterations,
+            )
+            if move is not None:
+                total_sims = int(meta.get("total_visits", 0))
+                new_iters = int(meta.get("iterations", 0))
+                reused_visits = int(meta.get("reused_visits", 0))
+                proven = int(meta.get("proven_winner", 0)) == player
+                if proven:
+                    reason = f"RAVE 算杀必胜 {total_sims}次"
+                else:
+                    reason = f"Hybrid RAVE {total_sims}次"
+                if danger_found:
+                    reason += " · 双威胁规避"
+                self._publish_explanation(
+                    move,
+                    reason,
+                    started,
+                    ranked=search_ranked,
+                    stats=stats,
+                    metadata={
+                        "iterations": new_iters,
+                        "total_visits": total_sims,
+                        "reused_visits": reused_visits,
+                        "proven_win": proven,
+                        "danger_found": danger_found,
+                        "dead_pruned": len(dead),
+                        "neural_prior_used": bool(neural_probs),
+                        "engine": "native-c11",
+                    },
+                )
+                return move, reason
 
         root_flat, base_empties, base_pos, red_cnt, blue_cnt, last_idx = _board_state_tuple(board)
         reused_root, reused_visits = self._try_reuse_subtree(board, player)

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """连通距离、0-1 BFS、候选点评分和性能测试。"""
 import time
 import unittest

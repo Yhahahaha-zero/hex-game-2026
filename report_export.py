@@ -8,6 +8,7 @@ from pathlib import Path
 import pygame
 
 from hex_board import COLOR_NAMES, cell_name
+from hex_notation import export_game_txt
 from game_records import save_match_record
 
 
@@ -27,7 +28,8 @@ def capture_screen(screen, output_dir=None, name=None):
 
 
 def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
-                         search_stats=None, output_dir=None, note=None):
+                         search_stats=None, output_dir=None, note=None,
+                         game_timers=None, ai_metadata=None):
     """导出一次完整报告目录并返回所有产物路径。"""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     root = Path(output_dir or REPORTS_DIR)
@@ -40,6 +42,8 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
         player_labels,
         timer,
         path=report_dir / "match.json",
+        game_timers=game_timers,
+        ai_metadata=ai_metadata,
     )
     labels = dict(player_labels or {})
     moves = []
@@ -97,8 +101,41 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
         },
         "note": note or "",
     }
+    if game_timers:
+        summary["game_timers_seconds"] = {
+            str(g): {
+                COLOR_NAMES.get(int(k), str(k)): round(float(v), 2)
+                for k, v in snap.items()
+            }
+            for g, snap in sorted(game_timers.items())
+        }
+    if ai_metadata:
+        summary["ai_metadata"] = dict(ai_metadata)
     summary_path = report_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 为已完成对局附带正式 TXT 棋谱（编码或队名不兼容时跳过，不影响主报告导出）
+    notation_paths = []
+    for result in getattr(engine, "results", ()):
+        game_no = result.get("game")
+        try:
+            sides = engine.sides_for_game(game_no)
+            red_name = labels.get(sides[1], sides[1])
+            blue_name = labels.get(sides[2], sides[2])
+            if red_name == blue_name:
+                red_name, blue_name = sides[1], sides[2]
+            txt_path = export_game_txt(
+                engine,
+                time_location=datetime.now().strftime("%Y.%m.%d local"),
+                event_name="Hex Match",
+                game_no=game_no,
+                path=report_dir / f"notation_game_{game_no}.txt",
+                red_team=red_name,
+                blue_team=blue_name,
+            )
+            notation_paths.append(txt_path)
+        except Exception:
+            continue
 
     screenshot_path = None
     if screen is not None:
@@ -110,6 +147,7 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
         "moves_csv": moves_path,
         "mcts_csv": stats_path,
         "summary_json": summary_path,
+        "notation_files": tuple(notation_paths),
         "screenshot": screenshot_path,
     }
 

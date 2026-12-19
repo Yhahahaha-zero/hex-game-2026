@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """桥型、双威胁、多威胁防守和关键路径测试。"""
 import unittest
 
@@ -10,9 +10,11 @@ from ai.tactics import (BRIDGE_WEIGHT, DOUBLE_BRIDGE_WEIGHT,
                         double_bridge_cells, edge3_bridge_mustplay_cells,
                         edge_bridge_mustplay_cells,
                         find_bridge_states, find_bridges,
-                        find_double_threat_moves, hex_distance,
+                        find_double_threat_moves, find_pairing_win_path,
+                        find_vc_winning_move, has_pairing_win, hex_distance,
                         is_dead_cell, key_path_cells, ladder_tactical_cells,
                         opponent_double_threat_replies, opponent_threats,
+                        pairing_defense_cells,
                         shortest_path_key_cells, shortest_path_key_weights)
 from hex_ai import winning_moves
 from hex_board import BLUE, HexBoard, RED
@@ -221,6 +223,43 @@ class TacticsTest(unittest.TestCase):
         self.assertIn((5, 5), alerts)
         self.assertGreaterEqual(alerts[(5, 5)], 6.0)
         self.assertEqual(board.grid, before)
+
+    def test_pairing_win_path_disjoint_carriers_and_vc_winning_move(self):
+        # 红方从 (5, 1) 沿 (-1, +2) 架设完整双空格石桥到 (1, 9)，配上下 2 路边桥 -> 两两载体不相交必胜
+        red_chain = HexBoard()
+        for q, r in ((5, 1), (4, 3), (3, 5), (2, 7), (1, 9)):
+            red_chain.place(q, r, RED)
+        carriers = find_pairing_win_path(red_chain, RED)
+        self.assertIsNotNone(carriers)
+        used = set()
+        for pair in carriers:
+            self.assertEqual(len(pair), 2)
+            for cell in pair:
+                self.assertNotIn(cell, used)
+                used.add(cell)
+        self.assertTrue(has_pairing_win(red_chain, RED))
+        self.assertEqual(pairing_defense_cells(red_chain, BLUE), used)
+
+        # 破坏其中一座石桥的唯一空位后，应不再误判为必胜
+        broken = red_chain.clone()
+        broken.place(*carriers[0][0], BLUE)
+        self.assertFalse(has_pairing_win(broken, RED))
+
+        # 蓝方横向 (+2, -1) 配对必胜链：缺 (9, 1) 一步即可建立左-右配对必胜
+        blue_almost = HexBoard()
+        for q, r in ((1, 5), (3, 4), (5, 3), (7, 2)):
+            blue_almost.place(q, r, BLUE)
+        self.assertFalse(has_pairing_win(blue_almost, BLUE))
+        vc_move = find_vc_winning_move(blue_almost, BLUE, candidates=[(9, 1), (8, 2)])
+        self.assertEqual(vc_move, (9, 1))
+        blue_almost.place(*vc_move, BLUE)
+        self.assertTrue(has_pairing_win(blue_almost, BLUE))
+
+        # 角格安全：物理连通直接返回空元组 ()
+        corner_win = HexBoard()
+        for r in range(11):
+            corner_win.place(0, r, RED)
+        self.assertEqual(find_pairing_win_path(corner_win, RED), ())
 
 
 if __name__ == "__main__":

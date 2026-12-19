@@ -176,9 +176,12 @@ class HexGame:
         self.coord_error = ""
         self.pending_elapsed_ms = 0.0
         self.mode_buttons = []
+        self.top_buttons = []
         self.overlay_buttons = []
         self.overlay_rect = pygame.Rect(0, 0, 0, 0)
         self.overlay_dismissed = False
+        self.game_timers = {}
+        self._last_saved_signature = None
         self.panel_message = ""
         self.replay = None
         self.replay_return_state = S_PLAY
@@ -520,7 +523,7 @@ class HexGame:
                 ai = HybridAI(
                     time_limit=0.80,
                     seed=int(base_seed) + seed_offset,
-                    candidate_limit=28,
+                    candidate_limit=56,
                 )
                 ai.name = "HybridAI·大师"
                 profile = dict(self.competition_profile or {})
@@ -595,6 +598,8 @@ class HexGame:
         self._finalize_memory_before_replacement()
         self.engine = HexEngine("玩家1", "玩家2")
         self.match_report_dir = None
+        self.game_timers = {}
+        self._last_saved_signature = None
         self.panel_message = ""
         self._reset_transient_state()
         self._sync_engine()
@@ -624,6 +629,8 @@ class HexGame:
         self.ai_status_message = ""
         self.panel_message = ""
         self.match_report_dir = None
+        self.game_timers = {}
+        self._last_saved_signature = None
         self.engine = HexEngine("玩家1", "玩家2")
         self._reset_transient_state()
         self._sync_engine()
@@ -637,13 +644,11 @@ class HexGame:
         return 1 if self.engine.side_of(color) == "玩家1" else 2
 
     def player_label(self, pid):
-        if self.mode == GameMode.HUMAN_VS_HUMAN:
+        if self.mode == GameMode.HUMAN_VS_HUMAN or self.human == pid:
             return f"玩家{pid}"
         if self.mode == GameMode.AI_VS_AI:
             return f"AI{pid}"
-        if self.human == pid:
-            return "对方"
-        return "我方AI"
+        return "AI"
 
     def is_human_color(self, color):
         """判断指定颜色当前是否由人类玩家执棋。"""
@@ -736,16 +741,54 @@ class HexGame:
         else:
             self._memory_call("abort_match", "match_restarted_before_finish")
 
+    def _current_game_timers(self):
+        timers = {
+            g: dict(snap) for g, snap in self.game_timers.items()
+        }
+        timers[self.engine.game_no] = self.timer.snapshot()
+        return timers
+
+    def _ai_record_metadata(self):
+        if self.mode == GameMode.HUMAN_VS_HUMAN:
+            return None
+        profile = self.competition_profile or {}
+        base = self._unwrap_ai()
+        return {
+            "difficulty": self.ai_difficulty,
+            "engine": str(profile.get("ai_engine", "hybrid")),
+            "ai_name": self.last_ai_name or str(getattr(base, "name", "") or ""),
+            "using_native": bool(getattr(base, "using_native", False)),
+            "neural_model_sha256": str(profile.get("neural_model_sha256", "") or ""),
+            "search_time_limit_ms": profile.get("search_time_limit_ms"),
+        }
+
+    def _record_signature(self):
+        return (
+            self.engine.state,
+            self.engine.game_no,
+            tuple(
+                (m["game"], m["no"], m["color"], m["q"], m["r"])
+                for m in self.engine.history
+            ),
+            tuple(
+                (r["game"], r["winner_color"], r.get("reason", ""))
+                for r in self.engine.results
+            ),
+        )
+
     def advance_match(self):
         if self.engine.state != STATE_GAME_OVER:
             return
+        # 切换下一局前保存刚结束这一局的计时快照，避免第 1 局用时丢失
+        finished_game_no = self.engine.game_no
+        self.timer.stop()
+        self.game_timers[finished_game_no] = self.timer.snapshot()
         self.engine.next_game()
         if self.engine.state == STATE_MATCH_OVER:
             # 终局进入总结算时保留第 2 局计时、最后落子与 AI 候选分析，避免报告用时归零或统计缺失
             self._stop_pondering()
             self._cancel_ai_worker()
             self._invalidate_analysis(hide=True)
-            self.timer.stop()
             self._sync_engine()
             self.overlay_dismissed = False
             self.state = S_MATCH_END
@@ -761,12 +804,21 @@ class HexGame:
 
     def save_record(self):
         try:
+            sig = self._record_signature()
+            if (sig == self._last_saved_signature
+                    and self.last_record_path is not None
+                    and self.last_record_path.exists()):
+                self.panel_message = f"记录无变化，沿用：{self.last_record_path.name}"
+                return
             self.last_record_path = save_match_record(
                 self.engine,
                 self.mode,
                 self._player_labels(),
                 self.timer,
+                game_timers=self._current_game_timers(),
+                ai_metadata=self._ai_record_metadata(),
             )
+            self._last_saved_signature = sig
             if self.engine.state == STATE_MATCH_OVER:
                 document = load_record(self.last_record_path)
                 context = self._memory_context()
@@ -875,6 +927,8 @@ class HexGame:
                 timer=self.timer,
                 screen=self.screen,
                 search_stats=search_stats,
+                game_timers=self._current_game_timers(),
+                ai_metadata=self._ai_record_metadata(),
             )
             self.match_report_dir = self.last_report_paths["directory"]
             self.panel_message = f"报告已导出：{self.match_report_dir.name}"
@@ -928,6 +982,18 @@ class HexGame:
         if self.history_panel.analysis_button.collidepoint(pos):
             self.start_analysis()
             return True
+        if self.state == S_REPLAY and self.replay is not None:
+            target = self.history_panel.history_click_target(pos)
+            if target is not None:
+                kind, value = target
+                if kind == "start":
+                    self.replay.goto(0)
+                elif kind == "end":
+                    self.replay.goto(self.replay.total_moves)
+                else:
+                    self.replay.goto(value)
+                self.sound.play("tick")
+                return True
         return False
 
     def on_click(self, pos):
@@ -940,6 +1006,11 @@ class HexGame:
             return
         if self._handle_panel_click(pos):
             return
+        if self.state == S_PLAY:
+            for rect, action in self.top_buttons:
+                if rect.collidepoint(pos):
+                    self._run_overlay_action(action)
+                    return
         if self.state == S_START:
             for rect, diff_key in self.difficulty_buttons:
                 if rect.collidepoint(pos):
@@ -960,23 +1031,20 @@ class HexGame:
             cell = self.pick(pos)
             if cell is None or not self.board.is_empty(*cell):
                 return
-            is_practical = self.mode in (
-                GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
-            )
-            self.apply_move(*cell, reason="手动录入" if is_practical else None)
+            self.apply_move(*cell)
 
     def clear_coord_input(self):
         self.coord_input = ""
         self.coord_error = ""
 
     def preview_coord_cell(self):
-        """将当前键盘录入缓冲按严格先纵后横（1A–11K）解析为 (q, r)，无效返回 None。"""
+        """将当前键盘输入缓冲按严格先纵后横（1A–11K）解析为 (q, r)，无效返回 None。"""
         if not self.coord_input:
             return None
         return parse_cell(self.coord_input.upper(), strict=True)
 
     def submit_coord_input(self):
-        """提交键盘直录的对方/当前方落子坐标（严格先纵后横 1A–11K）。"""
+        """提交键盘直输的落子坐标（严格先纵后横 1A–11K）。"""
         if self.state != S_PLAY or not self.is_human_turn():
             return False
         raw = self.coord_input.strip().upper()
@@ -992,10 +1060,7 @@ class HexGame:
             self.sound.play("tick")
             return False
         self.clear_coord_input()
-        is_practical = self.mode in (
-            GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
-        )
-        self.apply_move(*cell, reason="手动录入" if is_practical else None)
+        self.apply_move(*cell)
         return True
 
     def handle_coord_key(self, event):
@@ -1189,8 +1254,8 @@ class HexGame:
             self.last_ai_move = (q, r, color, reason or "", move_ms)
             move_no = len(self.engine.game_moves())
             print(
-                f"[实战落子] 第{self.engine.game_no}局 第{move_no}手 "
-                f"我方({CNAMES[color]}) -> {cell_name(q, r)} "
+                f"[AI落子] 第{self.engine.game_no}局 第{move_no}手 "
+                f"{CNAMES[color]} -> {cell_name(q, r)} "
                 f"(第{r + 1}行第{chr(65 + q)}列) | 耗时 {move_ms:.1f}ms"
                 + (f" | {reason}" if reason else ""),
                 flush=True,
@@ -1405,6 +1470,10 @@ class HexGame:
                             self.replay_previous()
                         elif event.key in (pygame.K_RIGHT, pygame.K_SPACE):
                             self.replay_next()
+                        elif event.key == pygame.K_HOME and self.replay is not None:
+                            self.replay.goto(0)
+                        elif event.key == pygame.K_END and self.replay is not None:
+                            self.replay.goto(self.replay.total_moves)
                         elif event.key == pygame.K_TAB:
                             self.replay_switch_game()
                         elif event.key in (pygame.K_1, pygame.K_2):
@@ -1469,7 +1538,7 @@ class HexGame:
         )
         if self.state != S_START:
             moves = (
-                self.replay.current_moves()
+                self.replay.moves
                 if replaying
                 else self.engine.game_moves(self.game_no)
             )
@@ -1502,6 +1571,7 @@ class HexGame:
                     else self.engine.current_color
                 ),
                 mouse_pos=self._to_canvas(pygame.mouse.get_pos()),
+                active_step=self.replay.step if replaying else None,
             )
         self.draw_hud()
         if self.state == S_START:

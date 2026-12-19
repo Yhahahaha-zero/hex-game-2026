@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """HexEngine 状态机、统一接口和两局制流程的单元测试。"""
 import unittest
 

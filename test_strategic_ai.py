@@ -36,15 +36,6 @@ class StrategicAITest(unittest.TestCase):
         explanation = ai.last_explanation.as_dict()
         self.assertEqual(explanation["selected_move"], move)
         self.assertEqual(explanation["tactic"], reason)
-        self.assertEqual(explanation["score_type"], "??????")
-        self.assertTrue(explanation["candidates"])
-
-    def test_strategic_ai_exposes_ranked_explanation(self):
-        ai = StrategicAI()
-        move, reason = ai.choose_move(HexBoard(), RED)
-        explanation = ai.last_explanation.as_dict()
-        self.assertEqual(explanation["selected_move"], move)
-        self.assertEqual(explanation["tactic"], reason)
         self.assertEqual(explanation["score_type"], "启发式综合分")
         self.assertTrue(explanation["candidates"])
 

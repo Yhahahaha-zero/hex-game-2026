@@ -660,3 +660,258 @@ def critical_cut_cells(board, player, candidates=None, limit=8):
         if urgency > 0.0:
             alerts[(q, r)] = round(urgency, 3)
     return alerts
+
+
+def find_pairing_win_path(board, player, max_nodes=256):
+    """检测 ``player`` 是否已拥有两两载体不相交的 2 空格虚连接必胜链（配对策略证明）。
+
+    使用严格数学定理（Shannon Pairing Strategy）：
+    - 同色相邻棋子组成 0 代价连通块节点；
+    - 两块之间若存在空位对 ``{p1, p2}`` 均为空的标准石桥或 2 路贴边桥，则连一条带载体掩码的边；
+    - 若能从起始边界到目标边界找到一条所有 2 格载体两两不相交的路径，则无论对手如何落子，
+      只要对手踩入任一载体对就立即回应另一格，即可 100% 保证最终物理连通获胜。
+
+    返回 ``tuple[tuple[tuple[int, int], ...], ...]``（各段 2 格载体）或 ``None``；
+    若已物理连通，返回空元组 ``()``。
+    """
+    _require_color(player)
+    grid = board.grid
+    rows = len(grid)
+    cols = len(grid[0])
+    total = rows * cols
+    neighbors = tuple(
+        tuple(
+            (r + dr) * cols + (q + dq)
+            for dq, dr in RING_DIRS
+            if 0 <= q + dq < cols and 0 <= r + dr < rows
+        )
+        for r in range(rows)
+        for q in range(cols)
+    )
+
+    # 1. 合并 player 的物理连通块
+    group_of = [-1] * total
+    num_groups = 0
+    for idx in range(total):
+        r, q = divmod(idx, cols)
+        if grid[r][q] != player or group_of[idx] != -1:
+            continue
+        stack = [idx]
+        group_of[idx] = num_groups
+        while stack:
+            cur = stack.pop()
+            for nb in neighbors[cur]:
+                nr, nq = divmod(nb, cols)
+                if grid[nr][nq] == player and group_of[nb] == -1:
+                    group_of[nb] = num_groups
+                    stack.append(nb)
+        num_groups += 1
+
+    if num_groups == 0:
+        return None
+
+    start_node = num_groups
+    goal_node = num_groups + 1
+    node_count = num_groups + 2
+    adj = [{} for _ in range(node_count)]
+
+    def add_edge(u, v, mask):
+        if u == v:
+            return
+        pair_set = adj[u].setdefault(v, set())
+        pair_set.add(mask)
+        rev_set = adj[v].setdefault(u, set())
+        rev_set.add(mask)
+
+    # 2. 边界直连（0 代价）
+    start_touched = set()
+    goal_touched = set()
+    if player == RED:
+        for q in range(cols):
+            g_top = group_of[q]
+            if g_top != -1:
+                start_touched.add(g_top)
+            g_bot = group_of[(rows - 1) * cols + q]
+            if g_bot != -1:
+                goal_touched.add(g_bot)
+    else:
+        for r in range(rows):
+            g_left = group_of[r * cols]
+            if g_left != -1:
+                start_touched.add(g_left)
+            g_right = group_of[r * cols + (cols - 1)]
+            if g_right != -1:
+                goal_touched.add(g_right)
+
+    if start_touched & goal_touched:
+        return ()
+    for g in start_touched:
+        add_edge(start_node, g, 0)
+    for g in goal_touched:
+        add_edge(g, goal_node, 0)
+
+    # 3. 2 路贴边桥（完整双空位载体）
+    if player == RED:
+        if rows >= 2:
+            for q in range(cols - 1):
+                g = group_of[cols + q]
+                if g != -1 and grid[0][q] == EMPTY and grid[0][q + 1] == EMPTY:
+                    add_edge(start_node, g, (1 << q) | (1 << (q + 1)))
+            for q in range(1, cols):
+                g = group_of[(rows - 2) * cols + q]
+                if g != -1 and grid[rows - 1][q] == EMPTY and grid[rows - 1][q - 1] == EMPTY:
+                    p1 = (rows - 1) * cols + q
+                    p2 = (rows - 1) * cols + (q - 1)
+                    add_edge(g, goal_node, (1 << p1) | (1 << p2))
+    else:
+        if cols >= 2:
+            for r in range(rows - 1):
+                g = group_of[r * cols + 1]
+                if g != -1 and grid[r][0] == EMPTY and grid[r + 1][0] == EMPTY:
+                    p1 = r * cols
+                    p2 = (r + 1) * cols
+                    add_edge(start_node, g, (1 << p1) | (1 << p2))
+            for r in range(1, rows):
+                g = group_of[r * cols + (cols - 2)]
+                if g != -1 and grid[r][cols - 1] == EMPTY and grid[r - 1][cols - 1] == EMPTY:
+                    p1 = r * cols + (cols - 1)
+                    p2 = (r - 1) * cols + (cols - 1)
+                    add_edge(g, goal_node, (1 << p1) | (1 << p2))
+
+    # 4. 标准石桥（两个己子间 2 个公共空位）
+    for r in range(rows):
+        for q in range(cols):
+            if grid[r][q] != player:
+                continue
+            g1 = group_of[r * cols + q]
+            for (dq, dr), (c1q, c1r), (c2q, c2r) in BRIDGE_PATTERNS:
+                tq, tr = q + dq, r + dr
+                if not (0 <= tq < cols and 0 <= tr < rows):
+                    continue
+                if grid[tr][tq] != player:
+                    continue
+                g2 = group_of[tr * cols + tq]
+                if g1 == g2:
+                    continue
+                if grid[r + c1r][q + c1q] == EMPTY and grid[r + c2r][q + c2q] == EMPTY:
+                    p1 = (r + c1r) * cols + (q + c1q)
+                    p2 = (r + c2r) * cols + (q + c2q)
+                    add_edge(g1, g2, (1 << p1) | (1 << p2))
+
+    if not adj[start_node] or not adj[goal_node]:
+        return None
+
+    # 5. 从 GOAL 反向 BFS 获取最短虚连接跳数，用于剪枝与启发排序
+    dist_to_goal = [-1] * node_count
+    dist_to_goal[goal_node] = 0
+    queue = [goal_node]
+    q_head = 0
+    while q_head < len(queue):
+        cur = queue[q_head]
+        q_head += 1
+        nd = dist_to_goal[cur] + 1
+        for nxt in adj[cur]:
+            if dist_to_goal[nxt] == -1:
+                dist_to_goal[nxt] = nd
+                queue.append(nxt)
+
+    if dist_to_goal[start_node] == -1:
+        return None
+
+    # 6. 有界 DFS 查找两两载体不相交的必胜路径
+    visited_groups = 1 << start_node
+    used_mask = 0
+    path_masks = []
+    expanded = 0
+
+    def dfs(u):
+        nonlocal expanded, visited_groups, used_mask
+        if u == goal_node:
+            return True
+        expanded += 1
+        if expanded > max_nodes:
+            return False
+        ordered_neighbors = sorted(
+            (nxt for nxt in adj[u] if dist_to_goal[nxt] != -1 and not ((visited_groups >> nxt) & 1)),
+            key=lambda nxt: (dist_to_goal[nxt], nxt),
+        )
+        for nxt in ordered_neighbors:
+            for mask in adj[u][nxt]:
+                if mask & used_mask:
+                    continue
+                prev_visited = visited_groups
+                prev_used = used_mask
+                visited_groups |= 1 << nxt
+                used_mask |= mask
+                if mask:
+                    path_masks.append(mask)
+                if dfs(nxt):
+                    return True
+                if mask:
+                    path_masks.pop()
+                visited_groups = prev_visited
+                used_mask = prev_used
+        return False
+
+    if not dfs(start_node):
+        return None
+
+    carriers = []
+    for mask in path_masks:
+        pair = []
+        m = mask
+        while m:
+            lsb = m & -m
+            idx = lsb.bit_length() - 1
+            r, q = divmod(idx, cols)
+            pair.append((q, r))
+            m ^= lsb
+        carriers.append(tuple(pair))
+    return tuple(carriers)
+
+
+def has_pairing_win(board, player, max_nodes=256):
+    """若 ``player`` 拥有严格两两不相交的 2 格桥/2路边桥配对必胜链则返回 True。"""
+    return find_pairing_win_path(board, player, max_nodes=max_nodes) is not None
+
+
+def find_vc_winning_move(board, player, candidates=None, max_checks=24):
+    """在候选集中查找可一步建立严格配对策略必胜链（Virtual Connection Win）的着法。
+
+    注意：调用方应先检查即时物理胜与紧急防守。返回 ``(q, r)`` 或 ``None``。
+    """
+    _require_color(player)
+    if has_pairing_win(board, player):
+        return None
+    if candidates is None:
+        moves = board.legal_moves()
+    else:
+        moves = list(candidates)
+
+    trial = clone_board(board)
+    checked = 0
+    for q, r in moves:
+        if checked >= max_checks:
+            break
+        if not trial.in_range(q, r) or not trial.is_empty(q, r):
+            continue
+        checked += 1
+        trial.grid[r][q] = player
+        if find_pairing_win_path(trial, player, max_nodes=128) is not None:
+            trial.grid[r][q] = EMPTY
+            return (q, r)
+        trial.grid[r][q] = EMPTY
+    return None
+
+
+def pairing_defense_cells(board, player, max_nodes=256):
+    """若对手已建立配对必胜链或即将通过单步桥接连通，返回关键载体干扰点集合。"""
+    _require_color(player)
+    opponent = _opponent(player)
+    carriers = find_pairing_win_path(board, opponent, max_nodes=max_nodes)
+    if not carriers:
+        return set()
+    cells = set()
+    for pair in carriers:
+        cells.update(pair)
+    return cells

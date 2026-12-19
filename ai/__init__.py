@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""???? AI ??"""
+"""海克斯棋 AI 模块。"""
 
 
 def create_ai_with_fallback(*args, **kwargs):

@@ -44,31 +44,38 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _extract_soft_policy(ai, board, chosen_move):
-    """从 HybridAI 的 last_explanation 中提取软策略分布（visits 加权 + 平滑）。"""
+def _extract_soft_policy_and_value(ai, board, chosen_move):
+    """从 HybridAI 的 last_explanation 中提取软策略分布（visits 加权）与根节点胜率估值。"""
     policy = np.zeros(POLICY_SIZE, dtype=np.float32)
+    root_q = None
     explanation = getattr(ai, "last_explanation", None)
     if explanation is not None:
         candidates = getattr(explanation, "candidates", ()) or ()
         total_visits = 0.0
+        weighted_q = 0.0
         for item in candidates:
             move = item.get("move")
             visits = item.get("visits")
+            score = item.get("score")
             if move is None or visits is None or visits <= 0:
                 continue
             q, r = move
             if board.in_range(q, r) and board.is_empty(q, r):
                 policy[move_to_index(q, r)] = float(visits)
                 total_visits += float(visits)
+                if score is not None:
+                    weighted_q += float(visits) * float(score)
         if total_visits > 0.0:
             policy /= total_visits
-            # 略微强化最终胜出着法，确保 argmax 与教师一致
+            # 略微强化最终胜出着法，同时保留访问分布作为软标签
             chosen_idx = move_to_index(*chosen_move)
-            policy[chosen_idx] = max(policy[chosen_idx], 0.35)
+            policy[chosen_idx] = max(policy[chosen_idx], 0.25)
             policy /= float(policy.sum())
-            return policy
+            if getattr(explanation, "score_type", "") == "蒙特卡洛胜率":
+                root_q = float(np.clip(2.0 * (weighted_q / total_visits) - 1.0, -1.0, 1.0))
+            return policy, root_q
     policy[move_to_index(*chosen_move)] = 1.0
-    return policy
+    return policy, root_q
 
 
 def _augment_4x_symmetries(state_np, policy_np, legal_mask_np):
@@ -103,8 +110,8 @@ def _augment_4x_symmetries(state_np, policy_np, legal_mask_np):
 
 
 def _generate_worker_games(args):
-    """子进程：并行生成强教师对局样本（含开局随机化与 180° 对称增强）。"""
-    worker_seed, game_count, teacher_time_limit, vs_strategic_ratio = args
+    """子进程：并行生成强 C11 教师对局样本（含开局多样化、软价值融合与 4 重对称增强）。"""
+    worker_seed, game_count, teacher_time_limit, vs_strategic_ratio, value_blend, teacher_use_nn = args
     from ai.hybrid_ai import HybridAI
     from ai.strategic_ai import StrategicAI
 
@@ -112,6 +119,7 @@ def _generate_worker_games(args):
     opening_pool = [
         (5, 5), (4, 6), (6, 4), (5, 4), (5, 6),
         (4, 5), (6, 5), (3, 7), (7, 3), (4, 7), (6, 3),
+        (3, 6), (7, 4), (5, 3), (5, 7), (4, 4), (6, 6),
     ]
     states_out = []
     policies_out = []
@@ -125,45 +133,63 @@ def _generate_worker_games(args):
         blue_is_teacher = (not vs_strategic) or (not red_is_teacher)
 
         red_ai = (
-            HybridAI(time_limit=teacher_time_limit, seed=rng.randint(1, 10_000_000))
+            HybridAI(
+                time_limit=teacher_time_limit,
+                seed=rng.randint(1, 10_000_000),
+                use_neural_prior=teacher_use_nn,
+            )
             if red_is_teacher else StrategicAI()
         )
         blue_ai = (
-            HybridAI(time_limit=teacher_time_limit, seed=rng.randint(1, 10_000_000))
+            HybridAI(
+                time_limit=teacher_time_limit,
+                seed=rng.randint(1, 10_000_000),
+                use_neural_prior=teacher_use_nn,
+            )
             if blue_is_teacher else StrategicAI()
         )
 
-        # 前 1~2 手轻度开局随机化，提高局面多样性，防止过拟合单一开局
-        random_plies = rng.choice((0, 1, 2))
+        # 前 0~3 手轻度开局随机化，显著拓宽中腹与攻防局面多样性
+        random_plies = rng.choice((0, 1, 2, 2, 3))
         game_records = []
         ply = 0
-        while engine.state == STATE_PLAYING:
-            board = engine.board
-            color = engine.current_color
-            ai = red_ai if color == RED else blue_ai
-            is_teacher = red_is_teacher if color == RED else blue_is_teacher
+        try:
+            while engine.state == STATE_PLAYING:
+                board = engine.board
+                color = engine.current_color
+                ai = red_ai if color == RED else blue_ai
+                is_teacher = red_is_teacher if color == RED else blue_is_teacher
 
-            if ply < random_plies:
-                legal_open = [m for m in opening_pool if board.is_empty(*m)]
-                move = rng.choice(legal_open) if legal_open else rng.choice(board.legal_moves())
-                reason = "diverse-opening"
-                record_sample = False
-            else:
-                move, reason = ai.choose_move(board, color)
-                record_sample = is_teacher
+                if ply < random_plies:
+                    legal_open = [m for m in opening_pool if board.is_empty(*m)]
+                    move = rng.choice(legal_open) if legal_open else rng.choice(board.legal_moves())
+                    reason = "diverse-opening"
+                    record_sample = False
+                else:
+                    move, reason = ai.choose_move(board, color)
+                    record_sample = is_teacher
 
-            if record_sample:
-                st = encode_board(board, color).numpy()
-                mk = get_legal_mask(board, "cpu").numpy()
-                pi = _extract_soft_policy(ai, board, move)
-                game_records.append((st, pi, mk, color))
+                if record_sample:
+                    st = encode_board(board, color).numpy()
+                    mk = get_legal_mask(board, "cpu").numpy()
+                    pi, root_q = _extract_soft_policy_and_value(ai, board, move)
+                    game_records.append((st, pi, mk, color, root_q))
 
-            engine.play_move(move[0], move[1], reason=reason)
-            ply += 1
+                engine.play_move(move[0], move[1], reason=reason)
+                ply += 1
+        finally:
+            if hasattr(red_ai, "close"):
+                red_ai.close()
+            if hasattr(blue_ai, "close"):
+                blue_ai.close()
 
         winner = engine.winner_color
-        for st, pi, mk, color in game_records:
-            val = 1.0 if color == winner else -1.0
+        for st, pi, mk, color, root_q in game_records:
+            z = 1.0 if color == winner else -1.0
+            if root_q is not None and value_blend > 0.0:
+                val = (1.0 - value_blend) * z + value_blend * root_q
+            else:
+                val = z
             for aug_s, aug_p, aug_m in _augment_4x_symmetries(st, pi, mk):
                 states_out.append(aug_s)
                 policies_out.append(aug_p)
@@ -179,11 +205,12 @@ def _generate_worker_games(args):
 
 
 def generate_dataset(games: int, workers: int, teacher_time_limit: float,
-                     vs_strategic_ratio: float, seed: int):
+                     vs_strategic_ratio: float, seed: int,
+                     value_blend: float = 0.35, teacher_use_nn: bool = False):
     workers = max(1, min(workers, games))
     per_worker = [games // workers + (1 if i < games % workers else 0) for i in range(workers)]
     tasks = [
-        (seed + i * 1009, count, teacher_time_limit, vs_strategic_ratio)
+        (seed + i * 1009, count, teacher_time_limit, vs_strategic_ratio, value_blend, teacher_use_nn)
         for i, count in enumerate(per_worker)
         if count > 0
     ]
@@ -323,17 +350,25 @@ def main():
     parser.add_argument("--epochs", type=int, default=24)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--seed", type=int, default=20261215)
+    parser.add_argument("--value-blend", type=float, default=0.35)
+    parser.add_argument("--teacher-use-nn", action="store_true")
     parser.add_argument(
         "--output",
         type=str,
         default=str(WORKSPACE_ROOT / "models" / "hex_model_v5_distilled.pt"),
+    )
+    parser.add_argument(
+        "--summary-out",
+        type=str,
+        default=str(WORKSPACE_ROOT / "evaluation" / "training" / "distill_v5_summary.json"),
     )
     args = parser.parse_args()
 
     started = time.perf_counter()
     print(
         f"[START] generating {args.games} teacher games "
-        f"(workers={args.workers}, teacher={args.teacher_ms}ms)...",
+        f"(workers={args.workers}, teacher={args.teacher_ms}ms, "
+        f"value_blend={args.value_blend}, teacher_nn={args.teacher_use_nn})...",
         flush=True,
     )
     states, policies, masks, values = generate_dataset(
@@ -342,6 +377,8 @@ def main():
         teacher_time_limit=args.teacher_ms / 1000.0,
         vs_strategic_ratio=args.vs_strategic_ratio,
         seed=args.seed,
+        value_blend=args.value_blend,
+        teacher_use_nn=args.teacher_use_nn,
     )
     gen_sec = time.perf_counter() - started
     print(f"[DATA] collected {len(states)} augmented samples in {gen_sec:.1f}s", flush=True)
@@ -361,7 +398,7 @@ def main():
         "encoding_version": ENCODING_VERSION,
         "model_state_dict": model.state_dict(),
         "trained_at": datetime.now().isoformat(timespec="seconds"),
-        "teacher": "HybridAI-RAVE-Solver",
+        "teacher": "HybridAI-C11-RAVE-Solver-VC",
         "games": args.games,
         "samples": int(len(states)),
         "final_metrics": history[-1],
@@ -371,9 +408,8 @@ def main():
     sha_path = output_path.with_suffix(output_path.suffix + ".sha256")
     sha_path.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8")
 
-    summary_dir = WORKSPACE_ROOT / "evaluation" / "training"
-    summary_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = summary_dir / "distill_v5_summary.json"
+    summary_path = Path(args.summary_out)
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "output_model": str(output_path),
@@ -381,6 +417,7 @@ def main():
         "games": args.games,
         "samples": int(len(states)),
         "teacher_ms": args.teacher_ms,
+        "value_blend": args.value_blend,
         "gen_seconds": round(gen_sec, 2),
         "train_seconds": round(train_sec, 2),
         "history": history,

@@ -512,7 +512,10 @@ class UITest(unittest.TestCase):
 
         game = hg.HexGame()
         game.start_mode(GameMode.HUMAN_RED_VS_AI)
-        self.assertEqual(game._player_labels(), {"玩家1": "对方", "玩家2": "我方AI"})
+        self.assertEqual(game._player_labels(), {"玩家1": "玩家1", "玩家2": "AI"})
+        self.assertEqual(GameMode.HUMAN_RED_VS_AI.label, "人机对战 · 玩家执红")
+        self.assertNotIn("对方", GameMode.HUMAN_RED_VS_AI.description)
+        self.assertNotIn("对方", GameMode.HUMAN_BLUE_VS_AI.description)
 
         # 空缓冲时按 C 不被坐标输入吞掉，保留给色盲快捷键
         self.assertFalse(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c)))
@@ -529,14 +532,14 @@ class UITest(unittest.TestCase):
         self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)))
         self.assertEqual(game.coord_input, "")
 
-        # 录入对方红方 6F (5,5) 并回车确认 -> 自动触发我方 AI 执蓝应子
+        # 键盘输入红方 6F (5,5) 并回车确认 -> 自动触发 AI 执蓝应子
         for k in (pygame.K_6, pygame.K_f, pygame.K_RETURN):
             self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=k)))
         self.assertEqual(game.board.grid[5][5], hg.RED)
-        self.assertEqual(game.engine.history[-1]["reason"], "手动录入")
+        self.assertEqual(game.engine.history[-1]["reason"], "")
         self.assertFalse(game.is_human_turn())
 
-        # 我方 AI 自动落子并更新 last_ai_move 播报
+        # AI 自动落子并更新 last_ai_move 播报
         game.ai = FixedReplyAI()
         game.update_ai()
         self.assertIsNotNone(game.ai_worker)
@@ -554,6 +557,73 @@ class UITest(unittest.TestCase):
             self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=k)))
         self.assertIn("已有棋子", game.coord_error)
         self.assertTrue(game.is_human_turn())
+
+    def test_stage2_per_game_timers_dedup_save_notation_and_replay_jump(self):
+        import json
+        import pygame
+        import hex_game as hg
+        from report_export import export_report_bundle
+
+        game = hg.HexGame()
+        game.start_mode(GameMode.HUMAN_VS_HUMAN)
+        # 完成第 1 局并记录第 1 局计时
+        for row in range(11):
+            game.apply_move(0, row)
+            if row < 10:
+                game.apply_move(10, row)
+        game.timer.totals[hg.RED] = 5.5
+        game.timer.totals[hg.BLUE] = 4.2
+        game.advance_match()
+        self.assertIn(1, game.game_timers)
+        self.assertGreater(game.game_timers[1][hg.RED], 0.0)
+
+        # 第 2 局落几手测试防重复保存与顶部快捷按钮
+        game.apply_move(5, 5)
+        game.apply_move(6, 4)
+        game.draw()
+        self.assertEqual(len(game.top_buttons), 2)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            rec_dir = root / "records"
+            with patch("game_records.RECORD_DIR", rec_dir):
+                game.save_record()
+                first_path = game.last_record_path
+                game.save_record()
+                self.assertEqual(game.last_record_path, first_path)
+                self.assertIn("无变化", game.panel_message)
+                self.assertEqual(len(list(rec_dir.glob("*.json"))), 1)
+
+            saved_doc = json.loads(first_path.read_text(encoding="utf-8"))
+            self.assertIn("game_timers_seconds", saved_doc)
+            self.assertIn("1", saved_doc["game_timers_seconds"])
+
+            def export_to_temp(*args, **kwargs):
+                kwargs["output_dir"] = root / "reports"
+                return export_report_bundle(*args, **kwargs)
+            with patch("hex_game.export_report_bundle", side_effect=export_to_temp):
+                game.export_report()
+            self.assertGreaterEqual(len(game.last_report_paths["notation_files"]), 1)
+            self.assertTrue(game.last_report_paths["notation_files"][0].exists())
+
+        # 复盘模式下点击历史行跳手与 |< / >| 按钮
+        self.assertTrue(game.start_replay(prefer_live=True))
+        game.draw()
+        self.assertGreaterEqual(len(game.history_panel.history_row_rects), 2)
+        first_row_rect, target_step = game.history_panel.history_row_rects[0]
+        game.on_click(first_row_rect.center)
+        self.assertEqual(game.replay.step, target_step)
+        game.on_click(game.history_panel.replay_end_button.center)
+        self.assertEqual(game.replay.step, game.replay.total_moves)
+        game.on_click(game.history_panel.replay_start_button.center)
+        self.assertEqual(game.replay.step, 0)
+        game.exit_replay()
+
+        # 点击顶部“主页”按钮返回 S_START
+        game.draw()
+        home_rect = next(r for r, act in game.top_buttons if act == "home")
+        game.on_click(home_rect.center)
+        self.assertEqual(game.state, hg.S_START)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

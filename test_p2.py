@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """SearchResult、报告导出和窗口适配测试。"""
 import os
 import tempfile
