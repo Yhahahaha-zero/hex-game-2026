@@ -50,16 +50,22 @@ def get_v6_onnx_session(onnx_path=None):
         return sess
 
 
-def predict_v6_root_policy(board, player, onnx_path=None):
-    """Return ``(probs_dict[(q, r), float], value_float)`` or ``({}, None)``."""
+def predict_v6_root_policy_and_ownership(board, player, onnx_path=None):
+    """Return ``(probs_dict[(q, r), float], value_float, red_ownership_grid)``."""
     sess = get_v6_onnx_session(onnx_path)
     if sess is None:
-        return {}, None
+        return {}, None, None
     try:
+        from hex_board import RED
         x = encode_board_v6(board, player)[None, ...]
         outputs = sess.run(None, {"board": x})
         logits = outputs[0][0].astype(np.float64)
         value = float(outputs[1][0])
+        ownership = None
+        if len(outputs) >= 3:
+            own_logits = np.clip(outputs[2][0].astype(np.float64), -20.0, 20.0)
+            own_canon = (1.0 / (1.0 + np.exp(-own_logits))).reshape(ROWS, COLS).astype(np.float32)
+            ownership = own_canon if player == RED else (1.0 - own_canon.T)
 
         legal_indices = []
         legal_moves = []
@@ -69,15 +75,21 @@ def predict_v6_root_policy(board, player, onnx_path=None):
                 legal_indices.append(idx)
                 legal_moves.append((q, r))
         if not legal_indices:
-            return {}, value
+            return {}, value, ownership
 
         sub = logits[legal_indices]
         sub = sub - np.max(sub)
         ex = np.exp(sub)
         probs = ex / np.sum(ex)
-        return {mv: float(p) for mv, p in zip(legal_moves, probs)}, value
+        return {mv: float(p) for mv, p in zip(legal_moves, probs)}, value, ownership
     except Exception:
-        return {}, None
+        return {}, None, None
+
+
+def predict_v6_root_policy(board, player, onnx_path=None):
+    """Return ``(probs_dict[(q, r), float], value_float)`` or ``({}, None)``."""
+    probs, value, _ = predict_v6_root_policy_and_ownership(board, player, onnx_path=onnx_path)
+    return probs, value
 
 
 def predict_v6_children_values(board, player, moves, onnx_path=None):

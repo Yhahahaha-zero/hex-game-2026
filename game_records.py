@@ -384,16 +384,21 @@ def load_record(path):
     return document
 
 
-def latest_record(directory=RECORD_DIR):
-    """Return the most recently modified JSON record path."""
+def list_records(directory=RECORD_DIR):
+    """Return all saved JSON record paths sorted newest-first."""
     directory = Path(directory)
     if not directory.exists():
-        return None
-    files = sorted(
+        return []
+    return sorted(
         directory.glob("*.json"),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )
+
+
+def latest_record(directory=RECORD_DIR):
+    """Return the most recently modified JSON record path."""
+    files = list_records(directory)
     return files[0] if files else None
 
 

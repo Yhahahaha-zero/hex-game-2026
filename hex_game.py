@@ -23,9 +23,9 @@ from ai.memory.trace import (
 )
 from game_mode import GameMode
 from game_records import (RecordValidationError, ReplaySession,
-                          build_match_record, latest_record, load_record,
-                          save_match_record)
-from game_timer import DualGameTimer
+                          build_match_record, latest_record, list_records,
+                          load_record, save_match_record)
+from game_timer import DualGameTimer, format_seconds
 from report_export import capture_screen, export_report_bundle
 from hex_board import BLUE, IllegalMoveError, RED, cell_name, parse_cell
 from hex_engine import (HexEngine, STATE_GAME_OVER, STATE_MATCH_OVER,
@@ -57,6 +57,34 @@ FONT_NAMES = {
     False: ("msyh.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc"),
     True: ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc"),
 }
+
+
+def _enable_windows_dpi_awareness():
+    """在 Windows 真实显示环境下启用 DPI 感知，避免系统位图模糊缩放。"""
+    if os.name != "nt" or os.environ.get("SDL_VIDEODRIVER") == "dummy":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _windows_dpi_scale():
+    """返回当前 Windows 系统 DPI 缩放倍数（如 150% 屏返回 1.5），无头环境返回 1.0。"""
+    if os.name != "nt" or os.environ.get("SDL_VIDEODRIVER") == "dummy":
+        return 1.0
+    try:
+        import ctypes
+        dpi = int(ctypes.windll.user32.GetDpiForSystem())
+        if dpi >= 96:
+            return max(1.0, min(2.0, dpi / 96.0))
+    except Exception:
+        pass
+    return 1.0
 
 
 def get_font(size, bold=False):
@@ -93,6 +121,7 @@ class HexGame:
 
     def __init__(self, analysis_advisor_factory=None, memory_collector=None,
                  memory_pipeline=None):
+        _enable_windows_dpi_awareness()
         pygame.init()
         self.sound = SoundManager()
         self.window = pygame.display.set_mode(self._initial_window_size(), pygame.RESIZABLE)
@@ -107,7 +136,12 @@ class HexGame:
         self.font_xl = get_font(52, bold=True)
         self.colorblind = False
         self.show_ownership = False
+        self.show_move_numbers = False
+        self.show_pv_overlay = False
         self.last_ownership = None
+        self.last_pv = ()
+        self.last_pv_start_color = None
+        self.eval_red_prob = None
         try:
             from ai.gpu_puct_ai import is_gpu_puct_available
             self.gpu_puct_ready = bool(is_gpu_puct_available())
@@ -186,6 +220,9 @@ class HexGame:
         self.last_ai_explanation = None
         self.last_ai_move = None
         self.last_ownership = None
+        self.last_pv = ()
+        self.last_pv_start_color = None
+        self.eval_red_prob = None
         self.coord_input = ""
         self.coord_error = ""
         self.pending_elapsed_ms = 0.0
@@ -219,9 +256,10 @@ class HexGame:
         info = pygame.display.Info()
         available_w = max(560, (info.current_w or WINDOW_W) - 40)
         available_h = max(420, (info.current_h or WINDOW_H) - 80)
-        scale = min(1.0, available_w / WINDOW_W, available_h / WINDOW_H)
+        target_scale = _windows_dpi_scale()
+        scale = min(target_scale, available_w / WINDOW_W, available_h / WINDOW_H)
         scale = max(0.35, scale)
-        return int(WINDOW_W * scale), int(WINDOW_H * scale)
+        return int(round(WINDOW_W * scale)), int(round(WINDOW_H * scale))
 
     def _resize_window(self, width, height):
         width = max(480, int(width))
@@ -438,6 +476,23 @@ class HexGame:
         target = self.ai if ai is None else ai
         return getattr(target, "base_ai", target) if target is not None else None
 
+    def _close_ais(self):
+        """显式释放 C11/GPU 搜索树与原生大内存池，避免频繁切换难度或模式时内存堆积。"""
+        seen = set()
+        for candidate in (self.ai, self._ais.get(1), self._ais.get(2)):
+            for obj in (candidate, self._unwrap_ai(candidate)):
+                if obj is None or id(obj) in seen:
+                    continue
+                seen.add(id(obj))
+                closer = getattr(obj, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+        self.ai = None
+        self._ais = {1: None, 2: None}
+
     def _reset_ai_tree(self):
         seen = set()
         for candidate in (self.ai, self._ais.get(1), self._ais.get(2)):
@@ -502,9 +557,9 @@ class HexGame:
         if difficulty not in valid:
             return False
         self._stop_pondering()
+        self._cancel_ai_worker()
+        self._close_ais()
         self.ai_difficulty = difficulty
-        self.ai = None
-        self._ais = {1: None, 2: None}
         self.sound.play("tick")
         return True
 
@@ -658,6 +713,9 @@ class HexGame:
         self.last_ai_explanation = None
         self.last_ai_move = None
         self.last_ownership = None
+        self.last_pv = ()
+        self.last_pv_start_color = None
+        self.eval_red_prob = None
         self.coord_input = ""
         self.coord_error = ""
         self._pending_memory_trace = None
@@ -693,10 +751,11 @@ class HexGame:
 
     def start_mode(self, mode):
         self._finalize_memory_before_replacement()
+        self._stop_pondering()
+        self._cancel_ai_worker()
+        self._close_ais()
         self.mode = GameMode(mode)
         self.human = self.mode.human_player
-        self.ai = None
-        self._ais = {1: None, 2: None}
         self.ai_status_message = ""
         self.panel_message = ""
         self.match_report_dir = None
@@ -914,6 +973,8 @@ class HexGame:
                     self.mode,
                     self._player_labels(),
                     self.timer,
+                    game_timers=self._current_game_timers(),
+                    ai_metadata=self._ai_record_metadata(),
                 )
             except Exception as exc:
                 self.panel_message = f"本场复盘构建失败：{exc}"
@@ -985,6 +1046,40 @@ class HexGame:
         self.panel_message = f"已切换至第 {self.replay.game_no} 局复盘"
         return True
 
+    def replay_switch_record(self, delta=1):
+        """在复盘模式下切换 artifacts/records/ 中的历史 JSON 存档（[ / ] 或 PgUp / PgDn）。"""
+        if self.state != S_REPLAY:
+            return False
+        files = list_records()
+        if not files:
+            self.panel_message = "暂无其他历史 JSON 存档"
+            return False
+        if self.last_record_path in files:
+            idx = (files.index(self.last_record_path) + int(delta)) % len(files)
+        else:
+            idx = 0
+        target = files[idx]
+        try:
+            document = load_record(target)
+            self.replay = ReplaySession(document)
+            self.last_record_path = target
+            self.panel_message = f"存档 {idx + 1}/{len(files)}：{target.name}"
+            self.sound.play("tick")
+            return True
+        except Exception as exc:
+            self.panel_message = f"切换存档失败：{exc}"
+            return False
+
+    def request_ai_move_now(self):
+        """AI 深搜期间请求提前停止并立即落子（M 键）。"""
+        if (self.state == S_PLAY and not self.is_human_turn()
+                and self.ai_worker is not None and self.ai_worker.is_alive()):
+            self.ai_worker.request_move_now()
+            self.panel_message = "已请求 AI 立即采用当前最佳着法落子…"
+            self.sound.play("tick")
+            return True
+        return False
+
     # ---------- 输入 ----------
     def export_report(self):
         search_stats = self.last_search_stats or self._last_nonempty_search_stats
@@ -1036,13 +1131,16 @@ class HexGame:
         if self.state == S_START:
             return False
         if self.history_panel.undo_button.collidepoint(pos):
-            self.undo_move()
+            if self.state != S_REPLAY:
+                self.undo_move()
             return True
         if self.history_panel.save_button.collidepoint(pos):
-            self.save_record()
+            if self.state != S_REPLAY:
+                self.save_record()
             return True
         if self.history_panel.export_button.collidepoint(pos):
-            self.export_report()
+            if self.state != S_REPLAY:
+                self.export_report()
             return True
         if self.history_panel.replay_button.collidepoint(pos):
             if self.state == S_REPLAY:
@@ -1051,7 +1149,8 @@ class HexGame:
                 self.start_replay()
             return True
         if self.history_panel.analysis_button.collidepoint(pos):
-            self.start_analysis()
+            if self.state != S_REPLAY:
+                self.start_analysis()
             return True
         if self.state == S_REPLAY and self.replay is not None:
             target = self.history_panel.history_click_target(pos)
@@ -1173,12 +1272,17 @@ class HexGame:
                     self.coord_error = ""
             return True
 
-        # 字母 A-K：仅在已输入行号数字后追加列标，保证空输入时 C 键仍可切换色盲配色
-        if pygame.K_a <= key <= pygame.K_k and self.coord_input and self.coord_input.isdigit():
-            letter = chr(ord("A") + (key - pygame.K_a))
-            self.coord_input = f"{self.coord_input}{letter}"
-            self.coord_error = ""
-            return True
+        # 字母 A-K：已输入行号数字后追加列标；空输入时若非全局快捷键则友好提示“先输行号”
+        if pygame.K_a <= key <= pygame.K_k:
+            if self.coord_input and self.coord_input.isdigit():
+                letter = chr(ord("A") + (key - pygame.K_a))
+                self.coord_input = f"{self.coord_input}{letter}"
+                self.coord_error = ""
+                return True
+            if not self.coord_input and key not in (pygame.K_c, pygame.K_h):
+                self.coord_error = "请先输行号(1-11)再输列标，如 6F"
+                self.sound.play("tick")
+                return True
         return False
 
     def _handle_overlay_click(self, pos):
@@ -1249,6 +1353,11 @@ class HexGame:
         if self.mode != GameMode.HUMAN_VS_HUMAN:
             moves = self.engine.game_moves()
             if moves and not self.is_human_color(moves[-1]["color"]):
+                if len(moves) == 1 and self.mode in (
+                    GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
+                ):
+                    self.panel_message = "AI 先手第 1 手不可单独悔棋，请直接应子或点重开"
+                    return False
                 count = min(2, len(moves))
 
         count = min(count, len(self.timer_history))
@@ -1256,6 +1365,7 @@ class HexGame:
             self.panel_message = "计时历史不可用，无法悔棋"
             return False
 
+        was_match_end = (self.state == S_MATCH_END)
         restore_index = len(self.timer_history) - count
         timer_snapshot = self.timer_history[restore_index]
         undone = self.engine.undo_move(count)
@@ -1271,6 +1381,15 @@ class HexGame:
         now = pygame.time.get_ticks()
         self._sync_engine()
         self.state = S_PLAY
+        self.overlay_dismissed = False
+        if was_match_end:
+            self.game_timers.pop(self.engine.game_no, None)
+            self.match_report_dir = None
+            self._last_saved_signature = None
+        self.last_ownership = None
+        self.last_pv = ()
+        self.last_pv_start_color = None
+        self.eval_red_prob = None
         self.win_at = None
         self.confetti = None
         self.last_move_at = now
@@ -1317,6 +1436,14 @@ class HexGame:
         self.timer_history.append(timer_snapshot)
         self.clear_coord_input()
         self._invalidate_analysis(mark_stale=True)
+        # 同步推进或清空 V 键主变预演：命中 PV[0] 则前进一步并翻转颜色，偏离则清空
+        if self.last_pv:
+            if (q, r) == self.last_pv[0]:
+                self.last_pv = self.last_pv[1:]
+                self.last_pv_start_color = BLUE if color == RED else RED
+            else:
+                self.last_pv = ()
+                self.last_pv_start_color = None
         now = pygame.time.get_ticks()
         self.last_move = (q, r, color, reason)
         self.last_move_at = now
@@ -1393,6 +1520,18 @@ class HexGame:
         own = getattr(inner_ai, "last_ownership", None) if inner_ai is not None else None
         if own is not None:
             self.last_ownership = own
+        exp_meta = (
+            dict(result.explanation.get("metadata") or {})
+            if isinstance(result.explanation, dict) else {}
+        )
+        pv_raw = exp_meta.get("pv") or ()
+        # Keep full PV starting at result.move; apply_move() will advance pv[0] once placed
+        self.last_pv = tuple(tuple(m) for m in pv_raw[:7] if isinstance(m, (list, tuple)) and len(m) == 2)
+        self.last_pv_start_color = result.color
+        wr = exp_meta.get("root_win_rate")
+        if wr is not None:
+            wr_f = max(0.0, min(1.0, float(wr)))
+            self.eval_red_prob = wr_f if result.color == RED else (1.0 - wr_f)
         if result.fallback_error:
             print(f"[AI] {result.fallback_error}")
             self.ai_status_message = "AI 执行失败"
@@ -1474,6 +1613,7 @@ class HexGame:
         self.ai_worker.start()
 
     def quit(self):
+        self._stop_pondering()
         self._finalize_memory_before_replacement()
         self._memory_call("flush", timeout=3.0)
         self._memory_call("close")
@@ -1493,6 +1633,7 @@ class HexGame:
         self._retired_workers = [
             worker for worker in self._retired_workers if worker.is_alive()
         ]
+        self._close_ais()
         self.sound.quit()
         pygame.quit()
         raise SystemExit
@@ -1544,11 +1685,29 @@ class HexGame:
                         self.show_ownership = not self.show_ownership
                         self.sound.play("tick")
                         if self.show_ownership and self.last_ownership is None:
-                            self.panel_message = "领地热图已开启（GPU-PUCT 落子后显示）"
+                            self.panel_message = "领地热图已开启（AI 落子后显示）"
                         elif self.show_ownership:
                             self.panel_message = "领地热图已开启"
                         else:
                             self.panel_message = "领地热图已关闭"
+                    elif event.key == pygame.K_n and not ctrl:
+                        self.show_move_numbers = not self.show_move_numbers
+                        self.sound.play("tick")
+                        self.panel_message = (
+                            "棋子手数编号已开启"
+                            if self.show_move_numbers else
+                            "棋子手数编号已关闭"
+                        )
+                    elif event.key == pygame.K_v and not ctrl:
+                        self.show_pv_overlay = not self.show_pv_overlay
+                        self.sound.play("tick")
+                        self.panel_message = (
+                            "AI 主变预演已开启"
+                            if self.show_pv_overlay else
+                            "AI 主变预演已关闭"
+                        )
+                    elif event.key == pygame.K_m and not ctrl:
+                        self.request_ai_move_now()
                     elif self.state == S_REPLAY:
                         if event.key == pygame.K_LEFT:
                             self.replay_previous()
@@ -1558,6 +1717,10 @@ class HexGame:
                             self.replay.goto(0)
                         elif event.key == pygame.K_END and self.replay is not None:
                             self.replay.goto(self.replay.total_moves)
+                        elif event.key in (pygame.K_LEFTBRACKET, pygame.K_PAGEUP):
+                            self.replay_switch_record(-1)
+                        elif event.key in (pygame.K_RIGHTBRACKET, pygame.K_PAGEDOWN):
+                            self.replay_switch_record(1)
                         elif event.key == pygame.K_TAB:
                             self.replay_switch_game()
                         elif event.key in (pygame.K_1, pygame.K_2):
@@ -1574,6 +1737,12 @@ class HexGame:
                     )
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     self.on_click(self._to_canvas(event.pos))
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+                    if self.state == S_REPLAY:
+                        self.replay_previous()
+                    elif self.state == S_PLAY and (self.coord_input or self.coord_error):
+                        self.clear_coord_input()
+                        self.sound.play("tick")
             self.hover = self.pick(self._to_canvas(pygame.mouse.get_pos()))
             if self.state == S_PLAY and not self.paused:
                 self.update_ai()
@@ -1606,6 +1775,24 @@ class HexGame:
         self.ripples = [
             event for event in self.ripples if now - event[3] <= 700
         ]
+        move_numbers = {
+            (q, r): idx for idx, (q, r, _) in enumerate(board.history, 1)
+        }
+        pv_moves = (
+            self.last_pv
+            if (self.show_pv_overlay and not replaying and self.state == S_PLAY)
+            else None
+        )
+        live_eval_red = None if replaying else self.eval_red_prob
+        if (not replaying and self.ai_worker is not None and self.ai_worker.is_alive()):
+            prog_cands = self.ai_worker.progress.get("candidates")
+            if prog_cands:
+                top_val = prog_cands[0].get("score")
+                if top_val is None:
+                    top_val = prog_cands[0].get("value")
+                if top_val is not None:
+                    v_f = max(0.0, min(1.0, float(top_val)))
+                    live_eval_red = v_f if self.ai_worker.color == RED else (1.0 - v_f)
         self.renderer.draw(
             self.screen,
             board,
@@ -1624,6 +1811,11 @@ class HexGame:
                 if (self.show_ownership and not replaying)
                 else None
             ),
+            show_numbers=self.show_move_numbers,
+            move_numbers=move_numbers,
+            pv_moves=pv_moves,
+            pv_start_color=self.last_pv_start_color,
+            eval_red_prob=live_eval_red,
         )
         if self.state != S_START:
             moves = (
@@ -1633,21 +1825,46 @@ class HexGame:
             )
             game_no = self.replay.game_no if replaying else self.game_no
             status = self._panel_status()
+            ai_thinking = (
+                not replaying
+                and self.ai_worker is not None
+                and self.ai_worker.is_alive()
+            )
             if replaying:
                 search_stats = ()
-            elif self.ai_worker is not None:
-                search_stats = tuple(self.ai_worker.progress.get("candidates", ()))
+                ai_explanation = None
+                if self.replay.step > 0 and self.replay.step <= len(self.replay.moves):
+                    rm = self.replay.moves[self.replay.step - 1]
+                    ai_explanation = {
+                        "step_no": self.replay.step,
+                        "side_label": CNAMES.get(rm.get("color"), ""),
+                        "selected_move": (rm.get("q"), rm.get("r")),
+                        "tactic": rm.get("reason", ""),
+                        "elapsed_ms": rm.get("ms"),
+                    }
+                doc = self.replay.document
+                gt = (doc.get("game_timers_seconds") or {}).get(str(game_no))
+                raw_t = gt if isinstance(gt, dict) else (doc.get("timers_seconds") or {})
+                timers_display = {
+                    RED: format_seconds(raw_t.get(str(RED), raw_t.get(RED, 0))),
+                    BLUE: format_seconds(raw_t.get(str(BLUE), raw_t.get(BLUE, 0))),
+                }
             else:
-                search_stats = self.last_search_stats
+                ai_explanation = self.last_ai_explanation
+                timers_display = self.timer.formatted()
+                if self.ai_worker is not None:
+                    search_stats = tuple(self.ai_worker.progress.get("candidates", ()))
+                else:
+                    search_stats = self.last_search_stats
             self.history_panel.draw(
                 self.screen,
                 moves,
                 game_no,
-                timers=self.timer.formatted(),
+                timers=timers_display,
                 ai_status=status,
                 replay_mode=replaying,
                 search_stats=search_stats,
-                ai_explanation=self.last_ai_explanation,
+                ai_explanation=ai_explanation,
                 undo_enabled=(
                     not replaying
                     and self.state in (S_PLAY, S_WIN, S_MATCH_END)
@@ -1661,6 +1878,7 @@ class HexGame:
                 ),
                 mouse_pos=self._to_canvas(pygame.mouse.get_pos()),
                 active_step=self.replay.step if replaying else None,
+                ai_thinking=ai_thinking,
             )
         self.draw_hud()
         if self.state == S_START:

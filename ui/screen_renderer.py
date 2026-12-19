@@ -198,6 +198,19 @@ class OverlayRenderer:
             )
             return
 
+        heat_tag = "H热图*" if getattr(self.game, "show_ownership", False) else "H热图"
+        num_tag = "N手数*" if getattr(self.game, "show_move_numbers", False) else "N手数"
+        pv_tag = "V主变*" if getattr(self.game, "show_pv_overlay", False) else "V主变"
+        shortcuts = (
+            "← →/右键 步进 · Tab 切局 · [ ] 换存档 · Esc 退出"
+            if replay_mode else
+            f"Ctrl+Z悔棋 · C配色 · {num_tag} · {heat_tag} · {pv_tag} · M快下 · F5复盘"
+        )
+        sc_surf = self.game.font_xs.render(shortcuts, True, theme.DIM_CLR)
+        sc_rect = sc_surf.get_rect(midright=(BOARD_W - 16, cy))
+        screen.blit(sc_surf, sc_rect)
+        max_pill_w = max(180, sc_rect.left - 30)
+
         last = (
             self.game.replay.last_move
             if replay_mode and self.game.replay is not None
@@ -222,12 +235,18 @@ class OverlayRenderer:
             else:
                 note = f"上一手 {CNAMES[color]} · {cname}"
                 if reason:
-                    note += f" · {str(reason)[:18]}"
+                    note += f" · {str(reason)}"
                 pill_bg = theme.PANEL
                 pill_border = theme.CHIP_EDGE
                 border_w = 1
-            surf = self.game.font_s.render(note, True, theme.TEXT_CLR)
-            pill = pygame.Rect(16, top + 7, surf.get_width() + 36, 30)
+            max_txt_w = max(80, max_pill_w - 36)
+            trimmed = note
+            if self.game.font_s.size(trimmed)[0] > max_txt_w:
+                while len(trimmed) > 1 and self.game.font_s.size(trimmed + "…")[0] > max_txt_w:
+                    trimmed = trimmed[:-1]
+                trimmed += "…"
+            surf = self.game.font_s.render(trimmed, True, theme.TEXT_CLR)
+            pill = pygame.Rect(16, top + 7, min(max_pill_w, surf.get_width() + 36), 30)
             theme.rrect(screen, pill, pill_bg, 10)
             pygame.draw.rect(screen, pill_border, pill, border_w, border_radius=10)
             pygame.draw.circle(screen, accent, (pill.x + 15, cy), 5)
@@ -237,19 +256,15 @@ class OverlayRenderer:
             prompt = (
                 "复盘起点 · 按 → 或空格步进"
                 if replay_mode else
-                "红方先行，点击空位或直接输入坐标（如 6F + Enter）"
+                "红方先行，点击空位或输坐标（如 6F + Enter）"
             )
-            self.blit(prompt, (20, cy), self.game.font_xs,
+            trimmed = prompt
+            if self.game.font_xs.size(trimmed)[0] > max_pill_w:
+                while len(trimmed) > 1 and self.game.font_xs.size(trimmed + "…")[0] > max_pill_w:
+                    trimmed = trimmed[:-1]
+                trimmed += "…"
+            self.blit(trimmed, (20, cy), self.game.font_xs,
                       theme.DIM_CLR, anchor="midleft")
-
-        heat_tag = "H 热图:开" if getattr(self.game, "show_ownership", False) else "H 热图"
-        shortcuts = (
-            "← → 步进 · Tab 切局 · Esc 退出复盘"
-            if replay_mode else
-            f"输坐标(6F+Enter) · Ctrl+Z 悔棋 · C 配色 · {heat_tag} · F5 复盘"
-        )
-        self.blit(shortcuts, (BOARD_W - 18, cy),
-                  self.game.font_xs, theme.DIM_CLR, anchor="midright")
 
     def draw_start_screen(self):
         screen = self.game.screen
@@ -360,7 +375,7 @@ class OverlayRenderer:
             if selected:
                 selected_desc = desc
                 if key == "pro" and getattr(self.game, "gpu_puct_ready", False):
-                    selected_desc = "RTX 5060 GPU-PUCT · 3–8s 自适应 + 60s 预思考 + HexNetV7 + H-Search"
+                    selected_desc = "RTX 5060 GPU-PUCT · 3–8s 自适应 · 60s 预思考 · HexNetV7"
                 fill, border, txt_clr = theme.GOLD_DEEP, theme.GOLD_DEEP, theme.WHITE
             elif hovered:
                 fill, border, txt_clr = theme.GOLD_SOFT, theme.GOLD_DEEP, theme.TEXT_CLR
@@ -372,7 +387,12 @@ class OverlayRenderer:
             screen.blit(surf, surf.get_rect(center=pill.center))
 
         if selected_desc:
-            self.blit(selected_desc, (right_x, hero.y + 100),
+            fitted_desc = selected_desc
+            if self.game.font_xs.size(fitted_desc)[0] > card_w:
+                while len(fitted_desc) > 1 and self.game.font_xs.size(fitted_desc + "…")[0] > card_w:
+                    fitted_desc = fitted_desc[:-1]
+                fitted_desc += "…"
+            self.blit(fitted_desc, (right_x, hero.y + 100),
                       self.game.font_xs, theme.DIM_CLR)
 
         self.blit("选择对战模式", (right_x, hero.y + 128),

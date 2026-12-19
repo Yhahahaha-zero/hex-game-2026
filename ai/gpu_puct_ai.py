@@ -292,6 +292,7 @@ class GPUPuctAI:
         self.use_opening_book = bool(use_opening_book)
         self.model_path = model_path
         self._cancel_event = None
+        self._move_now_event = None
         self._progress_callback = None
         self.last_explanation = None
         self.last_ownership = None
@@ -372,6 +373,11 @@ class GPUPuctAI:
         if self._fallback_ai is not None:
             self._fallback_ai.set_cancel_event(cancel_event)
 
+    def set_move_now_event(self, move_now_event):
+        self._move_now_event = move_now_event
+        if self._fallback_ai is not None and hasattr(self._fallback_ai, "set_move_now_event"):
+            self._fallback_ai.set_move_now_event(move_now_event)
+
     def set_progress_callback(self, callback):
         self._progress_callback = callback
         if self._fallback_ai is not None and hasattr(self._fallback_ai, "set_progress_callback"):
@@ -444,7 +450,7 @@ class GPUPuctAI:
         return 1.0 - own_canon.T
 
     def _run_puct_loop(self, board, player, budget_sec, *, cancel_event=None,
-                       stop_on_proven=True, max_evals=0,
+                       move_now_event=None, stop_on_proven=True, max_evals=0,
                        dirichlet_alpha=None, dirichlet_eps=None,
                        allow_adaptive=False, is_ponder=False):
         flat = np.asarray(board.grid, dtype=np.uint8).reshape(TOTAL)
@@ -488,6 +494,8 @@ class GPUPuctAI:
                 while True:
                     now = time.perf_counter()
                     if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if move_now_event is not None and move_now_event.is_set() and evals_done > 0:
                         break
                     if max_evals > 0 and evals_done >= max_evals:
                         break
@@ -740,6 +748,7 @@ class GPUPuctAI:
         move, stats, meta = self._run_puct_loop(
             board, player, self.time_limit,
             cancel_event=self._cancel_event,
+            move_now_event=self._move_now_event,
             stop_on_proven=True,
             max_evals=max_evals,
             allow_adaptive=self.adaptive_time,

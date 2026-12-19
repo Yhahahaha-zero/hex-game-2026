@@ -70,6 +70,7 @@ class BoardRenderer:
 
     def __init__(self, font_s, colorblind=False):
         self.font_s = font_s
+        self.font_num = pygame.font.Font(None, 18)
         self.colorblind = bool(colorblind)
         self.CC = {}
         self.CL = {}
@@ -307,10 +308,14 @@ class BoardRenderer:
 
     def draw(self, screen, board, hover=None, preview_color=None, win_path=None,
              last_move=None, can_hover=False, now_ms=None, last_move_at=None,
-             win_started_at=None, ripples=(), target_cell=None, ownership=None):
+             win_started_at=None, ripples=(), target_cell=None, ownership=None,
+             show_numbers=False, move_numbers=None, pv_moves=None,
+             pv_start_color=None, eval_red_prob=None):
         """绘制完整棋盘；所有游戏状态均由调用方提供。"""
         now = pygame.time.get_ticks() if now_ms is None else int(now_ms)
         screen.blit(self.static_surface, (0, 0))
+        if eval_red_prob is not None:
+            self.draw_eval_bar(screen, eval_red_prob)
         if ownership is not None:
             self.draw_ownership_overlay(screen, board, ownership)
         show_hover = bool(
@@ -324,13 +329,26 @@ class BoardRenderer:
         if show_target and board.is_empty(*target_cell):
             self.draw_hover_highlight(screen, target_cell, preview_color)
         self.draw_pieces(screen, board, last_move, now, last_move_at)
+        last_ready = True
+        if last_move and last_move_at is not None:
+            elapsed = now - int(last_move_at)
+            if 0 <= elapsed < 220 and theme.ease_out_back(elapsed / 220) < 0.72:
+                last_ready = False
+        if show_numbers and move_numbers:
+            self.draw_move_numbers(
+                screen, board, move_numbers, last_move=last_move,
+                skip_last=not last_ready,
+            )
+        if pv_moves:
+            self.draw_pv_overlay(screen, board, pv_moves, pv_start_color)
         self.draw_ripples(screen, ripples, now)
-        self.draw_last_marker(screen, last_move)
+        if last_ready:
+            self.draw_last_marker(screen, last_move, show_numbers=bool(show_numbers and move_numbers))
         self.draw_win_highlight(screen, win_path, now, win_started_at)
         if show_target:
             self.draw_target_overlay(screen, board, target_cell, preview_color)
         elif show_hover:
-            self.draw_hover_coord(screen, hover, preview_color)
+            self.draw_hover_coord(screen, hover, preview_color, ownership=ownership)
 
     def draw_ownership_overlay(self, screen, board, ownership):
         """绘制神经网络领地归属热图：红色系表示红方归属概率高，蓝色系表示蓝方归属概率高。"""
@@ -362,6 +380,74 @@ class BoardRenderer:
                     (*rgb, alpha),
                     hex_corners(cx, cy, SIZE - 3),
                 )
+        screen.blit(layer, (0, 0))
+        # 棋盘卡左下角绘制精简领地热图图例（不遮挡棋盘与坐标）
+        legend = pygame.Rect(34, 642, 184, 24)
+        theme.rrect(screen, legend, theme.PANEL, 7)
+        pygame.draw.rect(screen, theme.CHIP_EDGE, legend, 1, border_radius=7)
+        pygame.draw.circle(screen, red_rgb, (legend.x + 14, legend.centery), 5)
+        t_r = self.font_s.render("红方领地", True, theme.TEXT_CLR)
+        t_r = pygame.transform.smoothscale(
+            t_r, (max(1, int(t_r.get_width() * 0.78)), max(1, int(t_r.get_height() * 0.78)))
+        )
+        screen.blit(t_r, t_r.get_rect(midleft=(legend.x + 24, legend.centery)))
+        pygame.draw.circle(screen, blue_rgb, (legend.x + 104, legend.centery), 5)
+        t_b = self.font_s.render("蓝方领地", True, theme.TEXT_CLR)
+        t_b = pygame.transform.smoothscale(
+            t_b, (max(1, int(t_b.get_width() * 0.78)), max(1, int(t_b.get_height() * 0.78)))
+        )
+        screen.blit(t_b, t_b.get_rect(midleft=(legend.x + 114, legend.centery)))
+
+    def draw_eval_bar(self, screen, eval_red_prob):
+        """在棋盘卡左侧外缘绘制直观的红蓝胜率对比条（Evaluation Bar）。"""
+        p_red = max(0.03, min(0.97, float(eval_red_prob)))
+        bar = pygame.Rect(6, 114, 8, 552)
+        theme.rrect(screen, bar, self.CC[BLUE], 4)
+        red_h = max(4, int(round(bar.h * p_red)))
+        red_rect = pygame.Rect(bar.x, bar.y, bar.w, red_h)
+        theme.rrect(screen, red_rect, self.CC[RED], 4)
+        pygame.draw.rect(screen, theme.PANEL_EDGE, bar, 1, border_radius=4)
+        mid_y = bar.y + bar.h // 2
+        pygame.draw.line(screen, theme.GOLD, (bar.x - 1, mid_y), (bar.right, mid_y), 2)
+
+    def draw_move_numbers(self, screen, board, move_numbers, last_move=None, skip_last=False):
+        """在已落棋子中央绘制清晰的手数编号（按 N 键切换）。"""
+        last_xy = last_move[:2] if (last_move and len(last_move) >= 2) else None
+        for (q, r), num in move_numbers.items():
+            if not board.in_range(q, r) or board.grid[r][q] == EMPTY:
+                continue
+            if skip_last and (q, r) == last_xy:
+                continue
+            cx, cy = cell_center(q, r)
+            label = str(num)
+            is_last = (q, r) == last_xy
+            fg = theme.GOLD if is_last else theme.WHITE
+            sh = self.font_num.render(label, True, (42, 30, 18))
+            tx = self.font_num.render(label, True, fg)
+            screen.blit(sh, sh.get_rect(center=(cx + 1, cy + 1)))
+            screen.blit(tx, tx.get_rect(center=(cx, cy)))
+
+    def draw_pv_overlay(self, screen, board, pv_moves, start_color=None):
+        """在棋盘空位上以半透明编号徽标预演 AI 主变（按 V 键切换）。"""
+        valid = [
+            (q, r) for q, r in pv_moves[:6]
+            if board.in_range(q, r) and board.is_empty(q, r)
+        ]
+        if not valid:
+            return
+        layer = self._own_layer
+        layer.fill((0, 0, 0, 0))
+        centers = [cell_center(q, r) for q, r in valid]
+        if len(centers) >= 2:
+            pygame.draw.lines(layer, (*theme.GOLD_DEEP, 150), False, centers, 2)
+        cur = start_color if start_color in (RED, BLUE) else RED
+        for idx, (cx, cy) in enumerate(centers, 1):
+            rgb = self.CC[cur]
+            pygame.draw.circle(layer, (*rgb, 168), (int(cx), int(cy)), 12)
+            pygame.draw.circle(layer, (*theme.WHITE, 235), (int(cx), int(cy)), 12, 2)
+            txt = self.font_num.render(str(idx), True, theme.WHITE)
+            layer.blit(txt, txt.get_rect(center=(cx, cy)))
+            cur = BLUE if cur == RED else RED
         screen.blit(layer, (0, 0))
 
     def draw_pieces(self, screen, board, last_move=None, now_ms=0, last_move_at=None):
@@ -410,19 +496,28 @@ class BoardRenderer:
                 (cx - ghost.get_width() / 2, cy - ghost.get_height() / 2),
             )
 
-    def draw_hover_coord(self, screen, hover, preview_color=None):
-        """在悬停格附近绘制先纵后横坐标提示（如 6F）。"""
+    def draw_hover_coord(self, screen, hover, preview_color=None, ownership=None):
+        """在悬停格附近绘制先纵后横坐标提示（如 6F），支持角格双边与热图归属概率提示。"""
         cx, cy = cell_center(*hover)
-        label = cell_name(*hover)
+        q, r = hover
+        label = cell_name(q, r)
+        if q in (0, COLS - 1) and r in (0, ROWS - 1):
+            label += " · 双边角格"
+        if ownership is not None and 0 <= r < len(ownership) and 0 <= q < len(ownership[r]):
+            p_red = max(0.0, min(1.0, float(ownership[r][q])))
+            if p_red >= 0.5:
+                label += f" · 红{int(round(p_red * 100))}%"
+            else:
+                label += f" · 蓝{int(round((1.0 - p_red) * 100))}%"
         accent = self.main_color(preview_color) if preview_color in self.CC else theme.GOLD_DEEP
         text_surf = self.font_s.render(label, True, theme.TEXT_CLR)
         pad_x, pad_y = 9, 3
         badge_w = text_surf.get_width() + pad_x * 2
         badge_h = text_surf.get_height() + pad_y * 2
         bx = max(24 + badge_w / 2, min(BOARD_W - 24 - badge_w / 2, cx))
-        by = cy - SIZE - 16
-        if by - badge_h / 2 < 72:
-            by = cy + SIZE + 16
+        by = cy + SIZE + 18 if r == 0 else cy - SIZE - 16
+        if by - badge_h / 2 < 164:
+            by = cy + SIZE + 18
         rect = pygame.Rect(0, 0, badge_w, badge_h)
         rect.center = (int(round(bx)), int(round(by)))
         theme.rrect(screen, rect, theme.PANEL, 8)
@@ -450,8 +545,8 @@ class BoardRenderer:
         badge_w = text_surf.get_width() + pad_x * 2
         badge_h = text_surf.get_height() + pad_y * 2
         bx = max(24 + badge_w / 2, min(BOARD_W - 24 - badge_w / 2, cx))
-        by = cy - SIZE - 18
-        if by - badge_h / 2 < 72:
+        by = cy + SIZE + 18 if target_cell[1] == 0 else cy - SIZE - 18
+        if by - badge_h / 2 < 164:
             by = cy + SIZE + 18
         rect = pygame.Rect(0, 0, badge_w, badge_h)
         rect.center = (int(round(bx)), int(round(by)))
@@ -552,13 +647,18 @@ class BoardRenderer:
         screen.blit(layer, (0, 0))
 
     @staticmethod
-    def draw_last_marker(screen, last_move):
+    def draw_last_marker(screen, last_move, show_numbers=False):
         if not last_move or len(last_move) < 2:
             return
         q, r = last_move[:2]
         cx, cy = cell_center(q, r)
-        pygame.draw.circle(screen, (112, 82, 42), (cx, cy), 5)
-        pygame.draw.circle(screen, theme.GOLD, (cx, cy), 3)
+        pulse = BoardRenderer._pulse()
+        ring_r = 16 + int(round(pulse * 2.0))
+        pygame.draw.circle(screen, theme.GOLD_DEEP, (int(cx), int(cy)), ring_r + 1, 2)
+        pygame.draw.circle(screen, theme.GOLD, (int(cx), int(cy)), ring_r, 2)
+        if not show_numbers:
+            pygame.draw.circle(screen, (112, 82, 42), (cx, cy), 5)
+            pygame.draw.circle(screen, theme.GOLD, (cx, cy), 3)
 
     @staticmethod
     def _pulse():

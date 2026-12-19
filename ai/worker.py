@@ -87,6 +87,7 @@ class AIWorker:
         self._thread = None
         self._progress_lock = threading.Lock()
         self._cancel_event = threading.Event()
+        self._move_now_event = threading.Event()
         self._cancel_requested = False
         self._progress = {
             "phase": "idle",
@@ -131,6 +132,10 @@ class AIWorker:
         self._cancel_event.set()
         self._update_progress(phase="cancelling", best_move=None)
 
+    def request_move_now(self):
+        """Request soft early-stop so the AI immediately plays its current best move."""
+        self._move_now_event.set()
+
     def start(self):
         if self._thread is not None:
             raise RuntimeError("AIWorker 只能启动一次")
@@ -171,6 +176,9 @@ class AIWorker:
         setter = getattr(selected_ai, "set_cancel_event", None)
         if callable(setter):
             setter(self._cancel_event)
+        mn_setter = getattr(selected_ai, "set_move_now_event", None)
+        if callable(mn_setter):
+            mn_setter(self._move_now_event)
 
     def run(self):
         from hex_ai import BasicAI

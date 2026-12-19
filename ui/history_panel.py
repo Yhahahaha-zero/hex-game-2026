@@ -42,6 +42,7 @@ class HistoryPanel:
 
         self._scroll_offset = 0
         self._last_move_count = 0
+        self._last_active_step = None
         self.history_row_rects = []
         self.replay_start_button = pygame.Rect(0, 0, 0, 0)
         self.replay_end_button = pygame.Rect(0, 0, 0, 0)
@@ -78,7 +79,8 @@ class HistoryPanel:
              replay_enabled=True, replay_mode=False, search_stats=None,
              ai_explanation=None, undo_enabled=False,
              analysis_active=False, analysis_available=True,
-             active_color=None, mouse_pos=None, active_step=None):
+             active_color=None, mouse_pos=None, active_step=None,
+             ai_thinking=False):
         pygame.draw.rect(screen, PANEL_BG, (BOARD_W, 0, PANEL_W, WINDOW_H))
         pygame.draw.line(screen, PANEL_LINE, (BOARD_W, 0), (BOARD_W, WINDOW_H), 2)
 
@@ -104,7 +106,10 @@ class HistoryPanel:
         )
 
         # 卡片 4：AI 决策分析 / MCTS 候选条形图（y = 480..642）
-        self._draw_ai_card(screen, ai_explanation, search_stats)
+        self._draw_ai_card(
+            screen, ai_explanation, search_stats,
+            ai_thinking=ai_thinking, replay_mode=replay_mode,
+        )
 
         # 卡片 5：引擎与系统状态（y = 654..746）
         self._draw_status_card(screen, ai_status)
@@ -163,8 +168,8 @@ class HistoryPanel:
                       analysis_available=True, mouse=(-1, -1)):
         buttons = (
             (self.undo_button, "悔棋", undo_enabled, False),
-            (self.save_button, "保存记录", True, False),
-            (self.export_button, "导出报告", True, False),
+            (self.save_button, "保存记录", not replay_mode, False),
+            (self.export_button, "导出报告", not replay_mode, False),
             (self.replay_button, "退出复盘" if replay_mode else "复盘",
              replay_enabled, replay_mode),
         )
@@ -242,6 +247,21 @@ class HistoryPanel:
 
         visible = 8
         max_offset = max(0, total - visible)
+        if replay_mode and active_step is not None:
+            if active_step != self._last_active_step:
+                self._last_active_step = active_step
+                if active_step <= 0:
+                    self._scroll_offset = max_offset
+                else:
+                    # Keep active_step (1-based) strictly inside [start + 1, end]
+                    cur_end = total - self._scroll_offset
+                    cur_start = max(0, cur_end - visible)
+                    if active_step <= cur_start:
+                        self._scroll_offset = max(0, min(max_offset, total - (active_step + visible - 1)))
+                    elif active_step > cur_end:
+                        self._scroll_offset = max(0, min(max_offset, total - active_step))
+        else:
+            self._last_active_step = None
         self._scroll_offset = max(0, min(self._scroll_offset, max_offset))
 
         end = total - self._scroll_offset
@@ -328,14 +348,84 @@ class HistoryPanel:
                        self.body_font, rsn_clr)
             row_y += 22
 
-    def _draw_ai_card(self, screen, explanation, search_stats):
+    def _draw_ai_card(self, screen, explanation, search_stats,
+                      ai_thinking=False, replay_mode=False):
         rect = self.ai_card
         self._draw_card_frame(screen, rect)
         pygame.draw.rect(
             screen, theme.GOLD_DEEP, (rect.x + 12, rect.y + 12, 4, 16), border_radius=2
         )
-        self._text(screen, "AI 决策分析", (rect.x + 22, rect.y + 10),
+        if replay_mode:
+            title = "复盘当前手摘要"
+        elif ai_thinking and search_stats:
+            title = "AI 实时思考候选"
+        else:
+            title = "AI 决策分析"
+        self._text(screen, title, (rect.x + 22, rect.y + 10),
                    self.body_font, theme.TEXT_CLR)
+
+        if replay_mode:
+            pygame.draw.line(
+                screen, PANEL_LINE,
+                (rect.x + 10, rect.y + 36), (rect.right - 10, rect.y + 36), 1,
+            )
+            if not explanation:
+                self._text(screen, "复盘起点（尚未落子）", (rect.x + 14, rect.y + 48),
+                           self.body_font, theme.DIM_CLR)
+                self._text(screen, "按 → / 空格 逐步回放，点击历史行跳转", (rect.x + 14, rect.y + 76),
+                           self.small_font, theme.DIM_CLR)
+                return
+            elapsed = explanation.get("elapsed_ms")
+            if elapsed is not None and self.small_font:
+                ms_text = f"{float(elapsed):.1f} ms"
+                surf = self.small_font.render(ms_text, True, theme.GOLD_DEEP)
+                screen.blit(surf, surf.get_rect(topright=(rect.right - 12, rect.y + 11)))
+            selected = explanation.get("selected_move")
+            selected_text = cell_name(*selected) if selected else "-"
+            side_txt = str(explanation.get("side_label", "") or "")
+            step_no = explanation.get("step_no")
+            head = f"第 {step_no} 手 · {side_txt} {selected_text}" if step_no else f"{side_txt} {selected_text}"
+            self._text(screen, self._fit_text(head, self.body_font, rect.w - 24),
+                       (rect.x + 14, rect.y + 46), self.body_font, theme.TEXT_CLR)
+            tactic = str(explanation.get("tactic", "") or "棋手落子")
+            self._text(screen, self._fit_text(f"落子说明：{tactic}", self.small_font, rect.w - 24),
+                       (rect.x + 14, rect.y + 76), self.small_font, theme.DIM_CLR)
+            self._text(screen, "← → / 右键步进 · Tab 切局 · [ ] 换存档",
+                       (rect.x + 14, rect.bottom - 22), self.small_font, theme.GOLD_DEEP)
+            return
+
+        if ai_thinking and search_stats:
+            pygame.draw.line(
+                screen, PANEL_LINE,
+                (rect.x + 10, rect.y + 36), (rect.right - 10, rect.y + 36), 1,
+            )
+            stats = list(search_stats)[:4]
+            max_visits = max((int(item.get("visits", 0)) for item in stats), default=1)
+            max_visits = max(1, max_visits)
+            y = rect.y + 46
+            bar_x = rect.x + 56
+            bar_w = 148
+            for idx, item in enumerate(stats):
+                move = item.get("move")
+                label = cell_name(*move) if move else "-"
+                visits = int(item.get("visits", 0))
+                score = item.get("score")
+                if score is None:
+                    score = item.get("value")
+                pct = f" {int(round(float(score) * 100))}%" if score is not None else ""
+                self._text(screen, label, (rect.x + 14, y),
+                           self.body_font, theme.TEXT_CLR if idx == 0 else theme.DIM_CLR)
+                theme.rrect(screen, (bar_x, y + 4, bar_w, 11), theme.CHIP, 4)
+                fill_w = int(bar_w * visits / max_visits)
+                if fill_w > 0:
+                    bar_color = theme.GOLD_DEEP if idx == 0 else theme.GOLD
+                    theme.rrect(screen, (bar_x, y + 4, fill_w, 11), bar_color, 4)
+                self._text(screen, f"{visits}次{pct}", (bar_x + bar_w + 10, y),
+                           self.small_font, theme.TEXT_CLR if idx == 0 else theme.DIM_CLR)
+                y += 26
+            self._text(screen, "按 M 可立即采用当前最佳着法落子", (rect.x + 14, rect.bottom - 20),
+                       self.small_font, theme.GOLD_DEEP)
+            return
 
         if explanation:
             elapsed = explanation.get("elapsed_ms")

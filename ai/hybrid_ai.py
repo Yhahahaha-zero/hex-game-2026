@@ -935,7 +935,9 @@ class HybridAI:
                 self._active_prior_backend = "v5-pt"
         self.rng = random.Random(seed)
         self._cancel_event = None
+        self._move_now_event = None
         self.last_explanation = None
+        self.last_ownership = None
         self.analysis_candidate_limit = 8
 
         # 子树复用与后台预思考缓存
@@ -962,6 +964,9 @@ class HybridAI:
 
     def set_cancel_event(self, cancel_event):
         self._cancel_event = cancel_event
+
+    def set_move_now_event(self, move_now_event):
+        self._move_now_event = move_now_event
 
     def reset_tree(self):
         """清空缓存搜索树（新局、悔棋或换模式时调用）。"""
@@ -1019,11 +1024,15 @@ class HybridAI:
         if not self.use_neural_prior:
             return {}
         if self.prior_backend in ("auto", "v6"):
-            from ai.prior_v6 import predict_v6_root_policy
-            probs, val = predict_v6_root_policy(board, player, onnx_path=self.prior_onnx_path)
+            from ai.prior_v6 import predict_v6_root_policy_and_ownership
+            probs, val, own = predict_v6_root_policy_and_ownership(
+                board, player, onnx_path=self.prior_onnx_path
+            )
             if probs:
                 self._active_prior_backend = "v6-onnx"
                 self._last_root_value = val
+                if own is not None:
+                    self.last_ownership = own
                 return probs
         self._active_prior_backend = "v5-pt"
         return _predict_neural_root_policy(board, player)
@@ -1279,6 +1288,14 @@ class HybridAI:
                 search_ranked, danger_map=danger_map, neural_probs=neural_probs,
                 child_values=child_values,
             )
+            class _AnyStop:
+                def __init__(self, a, b):
+                    self._a, self._b = a, b
+                def is_set(self):
+                    return bool((self._a is not None and self._a.is_set())
+                                or (self._b is not None and self._b.is_set()))
+
+            stop_ev = _AnyStop(self._cancel_event, self._move_now_event)
             remaining_sec = max(0.010, deadline - time.perf_counter())
             move, stats, meta = self._native.search(
                 board,
@@ -1289,7 +1306,7 @@ class HybridAI:
                 restrict_to_cands=bool(danger_found),
                 time_limit_sec=remaining_sec,
                 config=self.native_config,
-                cancel_event=self._cancel_event,
+                cancel_event=stop_ev,
                 stop_on_root_proven=True,
                 min_iterations=self.native_config.min_iterations,
             )
@@ -1329,6 +1346,10 @@ class HybridAI:
                         "neural_root_value": (
                             round(float(self._last_root_value), 4)
                             if self._last_root_value is not None else None
+                        ),
+                        "root_win_rate": (
+                            round(stats[move][1] / stats[move][0], 4)
+                            if (move in stats and stats[move][0] > 0) else None
                         ),
                         "value_lookahead_count": len(child_values),
                         "threads_used": threads_used,

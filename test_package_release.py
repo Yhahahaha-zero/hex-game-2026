@@ -41,6 +41,7 @@ class PackageReleaseTest(unittest.TestCase):
         self.assertIn("hex_game/ai/model_v7.py", demo)
         self.assertIn("hex_game/competition_profile.unlimited_pro.json", demo)
         self.assertIn("hex_game/competition_profile.gpu_worldclass.json", demo)
+        self.assertIn("hex_game/start_game_gpu.bat", demo)
         self.assertIn("hex_game/tools/gtp_arena.py", demo)
         self.assertNotIn("hex_game/test_ai.py", demo)
         self.assertNotIn("models/hex_model_v5_reference.pt", demo)

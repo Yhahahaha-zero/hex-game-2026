@@ -85,7 +85,7 @@ def _demo_code_files(workspace_root):
     root_names = {
         "__init__.py", "hex_game.py", "hex_board.py", "hex_engine.py",
         "hex_ai.py", "game_mode.py", "game_timer.py", "game_records.py",
-        "report_export.py", "hex_notation.py", "start_game.bat",
+        "report_export.py", "hex_notation.py", "start_game.bat", "start_game_gpu.bat",
         "competition_profile.json", "competition_profile.unlimited_pro.json",
         "competition_profile.gpu_worldclass.json",
         "requirements.txt", "requirements-ai.txt", "requirements-dev.txt",

@@ -648,5 +648,112 @@ class UITest(unittest.TestCase):
         game.on_click(home_rect.center)
         self.assertEqual(game.state, hg.S_START)
 
+    def test_board_polish_live_card_replay_scroll_undo_cleanup_and_overlays(self):
+        import numpy as np
+        import pygame
+        import hex_game as hg
+        from ai.worker import AIWorker
+
+        game = hg.HexGame()
+        game.start_mode(GameMode.HUMAN_BLUE_VS_AI)
+
+        # 1. AI 先手第 1 手不可单独悔棋；正常人机一回合后悔棋清理过期热图/主变/胜率
+        game.apply_move(5, 5, reason="中心开局")
+        self.assertFalse(game.undo_move())
+        self.assertIn("AI 先手第 1 手", game.panel_message)
+
+        game.apply_move(6, 3)
+        game.last_ownership = np.full((11, 11), 0.7, dtype=np.float32)
+        game.last_pv = ((4, 6), (5, 4))
+        game.eval_red_prob = 0.65
+        self.assertTrue(game.undo_move())
+        self.assertIsNone(game.last_ownership)
+        self.assertEqual(game.last_pv, ())
+        self.assertIsNone(game.eval_red_prob)
+
+        # 2. 切难度显式释放旧 AI（防止 480MB C11 内存池堆积）
+        closed = []
+        class _DummyAI:
+            def close(self):
+                closed.append(True)
+        game.ai = _DummyAI()
+        game.set_ai_difficulty("master")
+        self.assertEqual(closed, [True])
+        self.assertIsNone(game.ai)
+
+        # 3. 棋子手数、主变预演、胜率条、角格提示、领地热图在无头环境下完整渲染
+        game.start_mode(GameMode.HUMAN_VS_HUMAN)
+        for q, r in ((0, 0), (5, 5), (6, 3), (4, 6)):
+            game.apply_move(q, r)
+        game.show_move_numbers = True
+        game.show_pv_overlay = True
+        game.show_ownership = True
+        game.last_ownership = np.linspace(0.1, 0.9, 121, dtype=np.float32).reshape(11, 11)
+        game.last_pv = ((5, 4), (7, 4), (8, 2))
+        game.last_pv_start_color = hg.RED
+        game.eval_red_prob = 0.62
+        game.hover = (0, 0)  # row-0 corner dual-edge hint (flips below to avoid A/B/C)
+        game.draw()
+
+        # 3b. 命中主变首步时自动推进并翻转执色，偏离主变时自动清空
+        game.apply_move(5, 4)
+        self.assertEqual(game.last_pv, ((7, 4), (8, 2)))
+        self.assertEqual(game.last_pv_start_color, hg.BLUE)
+        game.apply_move(10, 10)  # off-PV
+        self.assertEqual(game.last_pv, ())
+        self.assertIsNone(game.last_pv_start_color)
+        game.undo_move()
+        game.undo_move()
+
+        # 4. AI 思考中 live search_stats 优先于旧 explanation 渲染（不再被旧解释遮挡）
+        game.history_panel._draw_ai_card(
+            game.screen,
+            explanation={"selected_move": (5, 5), "tactic": "旧解释", "candidates": [{"move": (5, 5), "visits": 10, "score": 0.5}]},
+            search_stats=({"move": (6, 4), "visits": 999, "score": 0.71},),
+            ai_thinking=True,
+        )
+
+        # 5. 复盘模式自动滚动跟随 active_step，且点灰置按钮（分析/保存/导出）不误弹窗
+        for r in range(1, 10):
+            game.apply_move(1, r)
+            game.apply_move(2, r)
+        self.assertTrue(game.start_replay(prefer_live=True))
+        self.assertEqual(game.state, hg.S_REPLAY)
+        game.replay.goto(1)
+        game.draw()
+        self.assertGreater(game.history_panel._scroll_offset, 0)
+        game.replay.goto(game.replay.total_moves)
+        game.draw()
+        self.assertEqual(game.history_panel._scroll_offset, 0)
+
+        game.on_click(game.history_panel.analysis_button.center)
+        self.assertFalse(game.analysis_panel.visible)
+        game.exit_replay()
+
+        # 6. 空输入先按字母 F 给出友好先纵后横提示，不影响 C/H 快捷键
+        evt_f = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_f)
+        self.assertTrue(game.handle_coord_key(evt_f))
+        self.assertIn("先输行号", game.coord_error)
+        game.clear_coord_input()
+        evt_c = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c)
+        self.assertFalse(game.handle_coord_key(evt_c))
+
+        # 7. Move-Now 软早停不置 cancelled
+        w = AIWorker(game.board, hg.RED, 1)
+        w.request_move_now()
+        self.assertTrue(w._move_now_event.is_set())
+        self.assertFalse(w.cancelled)
+
+        # 8. CPU HexNetV6 ONNX 同步返回 ownership 热图（若 onnxruntime 可用）
+        from ai.prior_v6 import get_v6_onnx_session, predict_v6_root_policy_and_ownership
+        if get_v6_onnx_session() is not None:
+            probs, val, own = predict_v6_root_policy_and_ownership(game.board, hg.RED)
+            self.assertTrue(bool(probs))
+            self.assertIsNotNone(own)
+            self.assertEqual(own.shape, (11, 11))
+            self.assertGreaterEqual(float(own.min()), 0.0)
+            self.assertLessEqual(float(own.max()), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
