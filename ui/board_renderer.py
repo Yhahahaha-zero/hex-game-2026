@@ -306,20 +306,27 @@ class BoardRenderer:
 
     def draw(self, screen, board, hover=None, preview_color=None, win_path=None,
              last_move=None, can_hover=False, now_ms=None, last_move_at=None,
-             win_started_at=None, ripples=()):
+             win_started_at=None, ripples=(), target_cell=None):
         """绘制完整棋盘；所有游戏状态均由调用方提供。"""
         now = pygame.time.get_ticks() if now_ms is None else int(now_ms)
         screen.blit(self.static_surface, (0, 0))
         show_hover = bool(
             can_hover and hover and board.in_range(*hover) and board.is_empty(*hover)
         )
-        if show_hover:
+        show_target = bool(
+            can_hover and target_cell and board.in_range(*target_cell)
+        )
+        if show_hover and (not show_target or hover != target_cell):
             self.draw_hover_highlight(screen, hover, preview_color)
+        if show_target and board.is_empty(*target_cell):
+            self.draw_hover_highlight(screen, target_cell, preview_color)
         self.draw_pieces(screen, board, last_move, now, last_move_at)
         self.draw_ripples(screen, ripples, now)
         self.draw_last_marker(screen, last_move)
         self.draw_win_highlight(screen, win_path, now, win_started_at)
-        if show_hover:
+        if show_target:
+            self.draw_target_overlay(screen, board, target_cell, preview_color)
+        elif show_hover:
             self.draw_hover_coord(screen, hover, preview_color)
 
     def draw_pieces(self, screen, board, last_move=None, now_ms=0, last_move_at=None):
@@ -385,6 +392,37 @@ class BoardRenderer:
         rect.center = (int(round(bx)), int(round(by)))
         theme.rrect(screen, rect, theme.PANEL, 8)
         pygame.draw.rect(screen, accent, rect, 1, border_radius=8)
+        screen.blit(text_surf, text_surf.get_rect(center=rect.center))
+
+    def draw_target_overlay(self, screen, board, target_cell, preview_color=None):
+        """在键盘直录坐标的预瞄格上绘制醒目瞄准环与确认提示，防止比赛误录。"""
+        cx, cy = cell_center(*target_cell)
+        occupied = not board.is_empty(*target_cell)
+        ring_color = (196, 56, 48) if occupied else theme.GOLD_DEEP
+        outer_pts = hex_corners(cx, cy, SIZE - 1)
+        pygame.draw.polygon(screen, ring_color, outer_pts, 3)
+        if not occupied:
+            inner_pts = hex_corners(cx, cy, SIZE - 5)
+            pygame.draw.polygon(screen, theme.GOLD, inner_pts, 1)
+
+        label = (
+            f"{cell_name(*target_cell)} 已有棋子"
+            if occupied else
+            f"录入 {cell_name(*target_cell)} · Enter"
+        )
+        text_surf = self.font_s.render(label, True, theme.WHITE if occupied else theme.TEXT_CLR)
+        pad_x, pad_y = 10, 4
+        badge_w = text_surf.get_width() + pad_x * 2
+        badge_h = text_surf.get_height() + pad_y * 2
+        bx = max(24 + badge_w / 2, min(BOARD_W - 24 - badge_w / 2, cx))
+        by = cy - SIZE - 18
+        if by - badge_h / 2 < 72:
+            by = cy + SIZE + 18
+        rect = pygame.Rect(0, 0, badge_w, badge_h)
+        rect.center = (int(round(bx)), int(round(by)))
+        bg = (196, 56, 48) if occupied else theme.GOLD_SOFT
+        theme.rrect(screen, rect, bg, 8)
+        pygame.draw.rect(screen, ring_color, rect, 2, border_radius=8)
         screen.blit(text_surf, text_surf.get_rect(center=rect.center))
 
     def draw_ripples(self, screen, ripples, now_ms):

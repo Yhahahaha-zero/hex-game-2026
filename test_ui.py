@@ -500,5 +500,60 @@ class UITest(unittest.TestCase):
         self.assertIsNot(ai1, ai2)
         self.assertNotEqual(ai1.seed, ai2.seed)
 
+    def test_practical_keyboard_coord_entry_and_ai_auto_reply(self):
+        import pygame
+        import hex_game as hg
+
+        class FixedReplyAI:
+            name = "FixedReplyAI"
+
+            def choose_move(self, board, player):
+                return (6, 3), "测试应子"
+
+        game = hg.HexGame()
+        game.start_mode(GameMode.HUMAN_RED_VS_AI)
+        self.assertEqual(game._player_labels(), {"玩家1": "对方", "玩家2": "我方AI"})
+
+        # 空缓冲时按 C 不被坐标输入吞掉，保留给色盲快捷键
+        self.assertFalse(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c)))
+
+        # 键入 10C：第 10 行 C 列 -> (q=2, r=9)，输入中的 C 应正确进入坐标缓冲
+        self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_1)))
+        self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_0)))
+        self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c)))
+        self.assertEqual(game.coord_input, "10C")
+        self.assertEqual(game.preview_coord_cell(), (2, 9))
+        game.draw()
+
+        # Esc 清空缓冲
+        self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)))
+        self.assertEqual(game.coord_input, "")
+
+        # 录入对方红方 6F (5,5) 并回车确认 -> 自动触发我方 AI 执蓝应子
+        for k in (pygame.K_6, pygame.K_f, pygame.K_RETURN):
+            self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=k)))
+        self.assertEqual(game.board.grid[5][5], hg.RED)
+        self.assertEqual(game.engine.history[-1]["reason"], "手动录入")
+        self.assertFalse(game.is_human_turn())
+
+        # 我方 AI 自动落子并更新 last_ai_move 播报
+        game.ai = FixedReplyAI()
+        game.update_ai()
+        self.assertIsNotNone(game.ai_worker)
+        game.ai_worker.join(2.0)
+        game.update_ai()
+        game.ai_act_at = 0
+        game.update_ai()
+        self.assertEqual(game.board.grid[3][6], hg.BLUE)
+        self.assertIsNotNone(game.last_ai_move)
+        self.assertEqual(game.last_ai_move[:3], (6, 3, hg.BLUE))
+        game.draw()
+
+        # 重复录入已被占据的 6F 应被拦截并给出提示
+        for k in (pygame.K_6, pygame.K_f, pygame.K_RETURN):
+            self.assertTrue(game.handle_coord_key(pygame.event.Event(pygame.KEYDOWN, key=k)))
+        self.assertIn("已有棋子", game.coord_error)
+        self.assertTrue(game.is_human_turn())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

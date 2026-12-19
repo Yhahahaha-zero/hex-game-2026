@@ -27,7 +27,7 @@ from game_records import (RecordValidationError, ReplaySession,
                           save_match_record)
 from game_timer import DualGameTimer
 from report_export import capture_screen, export_report_bundle
-from hex_board import BLUE, IllegalMoveError, RED, cell_name
+from hex_board import BLUE, IllegalMoveError, RED, cell_name, parse_cell
 from hex_engine import (HexEngine, STATE_GAME_OVER, STATE_MATCH_OVER,
                         STATE_PLAYING)
 from ui import theme
@@ -42,6 +42,7 @@ from ui.sound import SoundManager
 S_START, S_PLAY, S_WIN, S_MATCH_END, S_REPLAY = range(5)
 WINDOW_W = BOARD_W + PANEL_W
 AI_DELAY_MS = 350
+HUMAN_VS_AI_DELAY_MS = 40
 WATCH_AUTO_MS = 1600
 CNAMES = {RED: "红方", BLUE: "蓝方"}
 AI_DIFFICULTIES = (
@@ -170,6 +171,9 @@ class HexGame:
         self.last_search_stats = ()
         self._last_nonempty_search_stats = ()
         self.last_ai_explanation = None
+        self.last_ai_move = None
+        self.coord_input = ""
+        self.coord_error = ""
         self.pending_elapsed_ms = 0.0
         self.mode_buttons = []
         self.overlay_buttons = []
@@ -579,6 +583,9 @@ class HexGame:
         self.last_search_stats = ()
         self._last_nonempty_search_stats = ()
         self.last_ai_explanation = None
+        self.last_ai_move = None
+        self.coord_input = ""
+        self.coord_error = ""
         self._pending_memory_trace = None
         self.overlay_dismissed = False
         self.overlay_buttons = []
@@ -630,11 +637,13 @@ class HexGame:
         return 1 if self.engine.side_of(color) == "玩家1" else 2
 
     def player_label(self, pid):
-        if self.mode == GameMode.HUMAN_VS_HUMAN or self.human == pid:
+        if self.mode == GameMode.HUMAN_VS_HUMAN:
             return f"玩家{pid}"
         if self.mode == GameMode.AI_VS_AI:
             return f"AI{pid}"
-        return "AI"
+        if self.human == pid:
+            return "对方"
+        return "我方AI"
 
     def is_human_color(self, color):
         """判断指定颜色当前是否由人类玩家执棋。"""
@@ -951,7 +960,90 @@ class HexGame:
             cell = self.pick(pos)
             if cell is None or not self.board.is_empty(*cell):
                 return
-            self.apply_move(*cell)
+            is_practical = self.mode in (
+                GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
+            )
+            self.apply_move(*cell, reason="手动录入" if is_practical else None)
+
+    def clear_coord_input(self):
+        self.coord_input = ""
+        self.coord_error = ""
+
+    def preview_coord_cell(self):
+        """将当前键盘录入缓冲按严格先纵后横（1A–11K）解析为 (q, r)，无效返回 None。"""
+        if not self.coord_input:
+            return None
+        return parse_cell(self.coord_input.upper(), strict=True)
+
+    def submit_coord_input(self):
+        """提交键盘直录的对方/当前方落子坐标（严格先纵后横 1A–11K）。"""
+        if self.state != S_PLAY or not self.is_human_turn():
+            return False
+        raw = self.coord_input.strip().upper()
+        if not raw:
+            return False
+        cell = parse_cell(raw, strict=True)
+        if cell is None:
+            self.coord_error = f"{raw} 无效（需 1A–11K）"
+            self.sound.play("tick")
+            return False
+        if not self.board.is_empty(*cell):
+            self.coord_error = f"{cell_name(*cell)} 已有棋子"
+            self.sound.play("tick")
+            return False
+        self.clear_coord_input()
+        is_practical = self.mode in (
+            GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
+        )
+        self.apply_move(*cell, reason="手动录入" if is_practical else None)
+        return True
+
+    def handle_coord_key(self, event):
+        """在轮到手动落子时支持直接键入 1A–11K + Enter 录入坐标，不冲突全局快捷键。"""
+        if self.state != S_PLAY or not self.is_human_turn():
+            return False
+        key = event.key
+        if key == pygame.K_ESCAPE:
+            if self.coord_input or self.coord_error:
+                self.clear_coord_input()
+                self.sound.play("tick")
+                return True
+            return False
+        if key == pygame.K_BACKSPACE:
+            if self.coord_input or self.coord_error:
+                self.coord_input = self.coord_input[:-1]
+                self.coord_error = ""
+                return True
+            return False
+        if key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self.coord_input:
+                self.submit_coord_input()
+                return True
+            return False
+
+        # 数字 0-9（主键盘或小键盘）：随时开启/追加行号（1..11）
+        digit = None
+        if pygame.K_0 <= key <= pygame.K_9:
+            digit = chr(ord("0") + (key - pygame.K_0))
+        elif pygame.K_KP0 <= key <= pygame.K_KP9:
+            digit = chr(ord("0") + (key - pygame.K_KP0))
+        if digit is not None:
+            if not self.coord_input and digit == "0":
+                return True
+            if (len(self.coord_input) < 2 and self.coord_input.isdigit()) or not self.coord_input:
+                candidate = self.coord_input + digit
+                if int(candidate) <= 11:
+                    self.coord_input = candidate
+                    self.coord_error = ""
+            return True
+
+        # 字母 A-K：仅在已输入行号数字后追加列标，保证空输入时 C 键仍可切换色盲配色
+        if pygame.K_a <= key <= pygame.K_k and self.coord_input and self.coord_input.isdigit():
+            letter = chr(ord("A") + (key - pygame.K_a))
+            self.coord_input = f"{self.coord_input}{letter}"
+            self.coord_error = ""
+            return True
+        return False
 
     def _handle_overlay_click(self, pos):
         """处理终局弹窗与顶部观盘条的显式按钮点击；点弹窗外空白仅收起弹窗不重置对局。"""
@@ -1016,6 +1108,7 @@ class HexGame:
         self._stop_pondering()
         self._reset_ai_tree()
         self._cancel_ai_request()
+        self.clear_coord_input()
         count = 1
         if self.mode != GameMode.HUMAN_VS_HUMAN:
             moves = self.engine.game_moves()
@@ -1086,10 +1179,22 @@ class HexGame:
         if trace is not None:
             self._memory_call("record_move", board_before, trace)
         self.timer_history.append(timer_snapshot)
+        self.clear_coord_input()
         self._invalidate_analysis(mark_stale=True)
         now = pygame.time.get_ticks()
         self.last_move = (q, r, color, reason)
         self.last_move_at = now
+        if (self.mode in (GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI)
+                and not self.is_human_color(color)):
+            self.last_ai_move = (q, r, color, reason or "", move_ms)
+            move_no = len(self.engine.game_moves())
+            print(
+                f"[实战落子] 第{self.engine.game_no}局 第{move_no}手 "
+                f"我方({CNAMES[color]}) -> {cell_name(q, r)} "
+                f"(第{r + 1}行第{chr(65 + q)}列) | 耗时 {move_ms:.1f}ms"
+                + (f" | {reason}" if reason else ""),
+                flush=True,
+            )
         self.ripples.append((q, r, color, now))
         self.ripples = self.ripples[-12:]
         self.sound.play("tap")
@@ -1164,7 +1269,12 @@ class HexGame:
         except Exception as exc:
             self._pending_memory_trace = None
             print(f"[MEMORY] 决策轨迹创建失败: {exc}")
-        self.ai_act_at = pygame.time.get_ticks() + AI_DELAY_MS
+        delay_ms = (
+            AI_DELAY_MS
+            if self.mode == GameMode.AI_VS_AI else
+            HUMAN_VS_AI_DELAY_MS
+        )
+        self.ai_act_at = pygame.time.get_ticks() + delay_ms
 
     def _ai_progress_text(self):
         if self.ai_worker is None:
@@ -1261,6 +1371,8 @@ class HexGame:
                         if event.key == pygame.K_ESCAPE:
                             self.close_analysis()
                         continue
+                    if not ctrl and self.handle_coord_key(event):
+                        continue
                     if event.key == pygame.K_ESCAPE:
                         if self.state == S_REPLAY:
                             self.exit_replay()
@@ -1353,6 +1465,7 @@ class HexGame:
             last_move_at=None if replaying else self.last_move_at,
             win_started_at=None if replaying else self.win_at,
             ripples=() if replaying else tuple(self.ripples),
+            target_cell=self.preview_coord_cell() if can_hover else None,
         )
         if self.state != S_START:
             moves = (

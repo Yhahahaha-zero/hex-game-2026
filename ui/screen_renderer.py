@@ -114,7 +114,10 @@ class OverlayRenderer:
         else:
             owner = self.game.player_label(self.game.player_of(color))
             if self.game.is_human_turn():
-                text = f"{CNAMES[color]} · {owner} 行棋"
+                if self.game.mode in (GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI):
+                    text = f"{CNAMES[color]} · 请录入对方落子"
+                else:
+                    text = f"{CNAMES[color]} · {owner} 行棋"
             elif "AI" in owner:
                 text = f"{CNAMES[color]} · {owner} 思考中"
             else:
@@ -138,6 +141,51 @@ class OverlayRenderer:
         pygame.draw.line(screen, theme.BAR_LINE, (0, top), (BOARD_W, top), 1)
         cy = top + 22
 
+        is_practical_ai = self.game.mode in (
+            GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI
+        )
+        coord_input = getattr(self.game, "coord_input", "")
+        coord_error = getattr(self.game, "coord_error", "")
+
+        # 优先展示键盘直录坐标条（防止比赛误触）
+        if not replay_mode and self.game.state == self.game.S_PLAY and (coord_input or coord_error):
+            preview = self.game.preview_coord_cell()
+            if coord_error and not coord_input:
+                note = f"录入提示：{coord_error}"
+                pill_bg = (252, 232, 228)
+                pill_border = (196, 56, 48)
+                text_clr = (156, 36, 32)
+            else:
+                state_tag = ""
+                if preview is not None:
+                    if self.game.board.is_empty(*preview):
+                        state_tag = f" · 第{preview[1] + 1}行第{chr(65 + preview[0])}列"
+                    else:
+                        state_tag = " · 已有棋子"
+                elif coord_error:
+                    state_tag = f"  ({coord_error})"
+                who = "对方坐标" if is_practical_ai else "落子坐标"
+                note = f"键盘录入{who}：{coord_input}_{state_tag}"
+                bad = (preview is not None and not self.game.board.is_empty(*preview)) or bool(coord_error)
+                pill_bg = (252, 232, 228) if bad else theme.GOLD_SOFT
+                pill_border = (196, 56, 48) if bad else theme.GOLD_DEEP
+                text_clr = (156, 36, 32) if bad else theme.TEXT_CLR
+
+            surf = self.game.font_s.render(note, True, text_clr)
+            pill = pygame.Rect(16, top + 6, min(BOARD_W - 290, surf.get_width() + 28), 32)
+            theme.rrect(screen, pill, pill_bg, 10)
+            pygame.draw.rect(screen, pill_border, pill, 2, border_radius=10)
+            screen.blit(surf, surf.get_rect(midleft=(pill.x + 14, cy)))
+
+            self.blit(
+                "Enter 确认落子 · Backspace 退格 · Esc 清空",
+                (BOARD_W - 18, cy),
+                self.game.font_xs,
+                theme.DIM_CLR,
+                anchor="midright",
+            )
+            return
+
         last = (
             self.game.replay.last_move
             if replay_mode and self.game.replay is not None
@@ -146,25 +194,51 @@ class OverlayRenderer:
         if last:
             q, r, color, reason = last
             accent = self.game.renderer.main_color(color)
-            note = f"上一手 {CNAMES[color]} · {cell_name(q, r)}"
-            if reason:
-                note += f" · {str(reason)[:20]}"
+            cname = cell_name(q, r)
+            ai_moved = (
+                not replay_mode
+                and is_practical_ai
+                and not self.game.is_human_color(color)
+            )
+            if ai_moved:
+                ai_rec = getattr(self.game, "last_ai_move", None)
+                ms_tag = f" · {ai_rec[4]:.0f}ms" if ai_rec and ai_rec[:3] == (q, r, color) else ""
+                note = f"我方({CNAMES[color][:1]})落子 {cname}（{r + 1}行{chr(65 + q)}列）{ms_tag}"
+                pill_bg = theme.GOLD_SOFT
+                pill_border = accent
+                border_w = 2
+            else:
+                prefix = "对方" if (not replay_mode and is_practical_ai) else "上一手"
+                note = f"{prefix} {CNAMES[color]} · {cname}"
+                if reason and reason != "手动录入":
+                    note += f" · {str(reason)[:18]}"
+                pill_bg = theme.PANEL
+                pill_border = theme.CHIP_EDGE
+                border_w = 1
             surf = self.game.font_s.render(note, True, theme.TEXT_CLR)
             pill = pygame.Rect(16, top + 7, surf.get_width() + 36, 30)
-            theme.rrect(screen, pill, theme.PANEL, 10)
-            pygame.draw.rect(screen, theme.CHIP_EDGE, pill, 1, border_radius=10)
+            theme.rrect(screen, pill, pill_bg, 10)
+            pygame.draw.rect(screen, pill_border, pill, border_w, border_radius=10)
             pygame.draw.circle(screen, accent, (pill.x + 15, cy), 5)
             pygame.draw.circle(screen, self.game.renderer.CD[color], (pill.x + 15, cy), 5, 1)
             screen.blit(surf, surf.get_rect(midleft=(pill.x + 27, cy)))
         else:
-            prompt = "复盘起点 · 按 → 或空格步进" if replay_mode else "红方先行，点击任意空位落子"
+            if replay_mode:
+                prompt = "复盘起点 · 按 → 或空格步进"
+            elif is_practical_ai:
+                prompt = "点击棋盘或直接输入坐标（如 6F + Enter）录入对方落子"
+            else:
+                prompt = "红方先行，点击空位或直接输入坐标（如 6F + Enter）"
             self.blit(prompt, (20, cy), self.game.font_xs,
                       theme.DIM_CLR, anchor="midleft")
 
         shortcuts = (
             "← → 步进 · Tab 切局 · Esc 退出复盘"
-            if replay_mode else
-            "C 配色 · Ctrl+Z 悔棋 · Ctrl+S 保存 · F5 复盘 · F6 分析"
+            if replay_mode else (
+                "直敲坐标(如 6F+Enter)录入 · Ctrl+Z 撤回 · C 配色"
+                if is_practical_ai else
+                "C 配色 · Ctrl+Z 悔棋 · Ctrl+S 保存 · F5 复盘 · F6 分析"
+            )
         )
         self.blit(shortcuts, (BOARD_W - 18, cy),
                   self.game.font_xs, theme.DIM_CLR, anchor="midright")
