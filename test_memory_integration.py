@@ -87,7 +87,7 @@ class MemoryIntegrationTest(unittest.TestCase):
                 "candidates": [{"move": tuple(move), "score": 1.0}],
             },
         )
-        with patch.object(hg, "AI_DELAY_MS", 0):
+        with patch.object(hg, "AI_DELAY_MS", 0), patch.object(hg, "HUMAN_VS_AI_DELAY_MS", 0):
             game._consume_ai_result(result)
             game.update_ai()
 

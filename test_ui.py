@@ -400,7 +400,7 @@ class UITest(unittest.TestCase):
 
         game = hg.HexGame()
         game.draw()
-        self.assertEqual(len(game.difficulty_buttons), 4)
+        self.assertEqual(len(game.difficulty_buttons), 5)
         self.assertEqual(game.ai_difficulty, "competition")
 
         # 确认难度按钮彼此不重叠，且不与 4 张模式卡片重叠
@@ -436,7 +436,25 @@ class UITest(unittest.TestCase):
         game._stop_pondering()
         self.assertIsNone(game._ponder_thread)
 
-        # 切回竞赛默认档并重置回主页
+        # 切回竞赛默认档并验证新增“赛场Pro(2000ms)”档位与实时状态栏展示
+        self.assertTrue(game.set_ai_difficulty("pro"))
+        self.assertEqual(game.ai_difficulty, "pro")
+        pro_loader = game._make_ai_loader()
+        self.assertIsNotNone(pro_loader)
+        pro_ai, _ = pro_loader()
+        try:
+            self.assertAlmostEqual(pro_ai.time_limit, 2.00, places=2)
+            self.assertEqual(pro_ai.candidate_limit, 60)
+            self.assertTrue(pro_ai.use_value_lookahead)
+            game.ai = pro_ai
+            game.competition_profile = getattr(pro_ai, "competition_profile", None)
+            status_lines = game._competition_status_lines()
+            self.assertIn("2000", status_lines[3])
+            if getattr(pro_ai, "_active_prior_backend", None) == "v6-onnx":
+                self.assertIn("HexNetV6 ONNX", status_lines[2])
+        finally:
+            pro_ai.close()
+
         game.set_ai_difficulty("competition")
         self.assertEqual(game.ai_difficulty, "competition")
         game.reset_match(show_intro=True)

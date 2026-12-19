@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "profile_name": "hex-unlimited-pro-ultra9",
+  "profile_version": "2.0.0-pro",
+  "ai_engine": "hybrid",
+  "search_time_limit_ms": 2000,
+  "hard_move_limit_ms": 5000,
+  "random_seed": 20261219,
+  "memory_mode": "off",
+  "memory_db": null,
+  "neural_model_file": "hex_model_v5.pt",
+  "neural_model_sha256": "2510a5ea274eb4dd5ef4308048a7d5dff8bd4df6069db9c66755cd2ce97997f9",
+  "benchmark_file": "evaluation/benchmark_results/hexnet_v6_gate.json",
+  "tournament_games": 40,
+  "tournament_final_games": 200,
+  "freeze_commit": null,
+  "notes": "No-clock competition profile tuned for Intel Core Ultra 9 275HX + RTX 5060 (Shared-Tree 12-thread C11 + H-Search VC + Virtual Loss + HexNetV6 ONNX prior, ~1M unified deep sims/move). Retains v5 SHA256 compatibility field."
+}

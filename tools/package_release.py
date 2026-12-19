@@ -65,7 +65,13 @@ def _selected_assets(workspace_root):
     sidecar = model_path.with_name(model_path.name + ".sha256")
     config = model_path.with_name(model_path.stem + "_config.json")
     common_config = models_root / "model_config.json"
-    for path in (sidecar, config, common_config):
+    for path in (
+        sidecar,
+        config,
+        common_config,
+        models_root / "hex_model_v6.onnx",
+        models_root / "hex_model_v6.onnx.data",
+    ):
         if path.is_file():
             assets.append(path)
     return assets, metadata
@@ -77,15 +83,17 @@ def _demo_code_files(workspace_root):
         "__init__.py", "hex_game.py", "hex_board.py", "hex_engine.py",
         "hex_ai.py", "game_mode.py", "game_timer.py", "game_records.py",
         "report_export.py", "hex_notation.py", "start_game.bat",
-        "competition_profile.json",
+        "competition_profile.json", "competition_profile.unlimited_pro.json",
         "requirements.txt", "requirements-ai.txt", "requirements-dev.txt",
         "pyproject.toml",
     }
     ai_names = {
         "__init__.py", "explanation.py", "evaluation.py", "tactics.py",
-        "encode.py", "hybrid_ai.py", "strategic_ai.py", "neural_ai.py",
-        "ai_factory.py", "mcts.py", "model_v5.py", "search_result.py",
-        "worker.py",
+        "encode.py", "encode_v6.py", "hybrid_ai.py", "strategic_ai.py",
+        "neural_ai.py", "ai_factory.py", "competition_config.py",
+        "mcts.py", "model_v5.py", "model_v6.py", "prior_v6.py",
+        "native_mcts.py", "hex_mcts_core.dll", "hex_mcts_core.c", "hex_vc.h",
+        "search_result.py", "worker.py",
     }
     files = []
     for name in root_names:
@@ -102,7 +110,7 @@ def _demo_code_files(workspace_root):
     files.extend(
         path for path in memory_root.glob("*.py") if path.is_file()
     )
-    for name in ("__init__.py", "check_model.py"):
+    for name in ("__init__.py", "check_model.py", "gtp_engine.py", "tactical_suite.py"):
         path = code_root / "tools" / name
         if path.is_file():
             files.append(path)
@@ -176,7 +184,7 @@ def _git_commit(workspace_root):
 def environment_info(workspace_root=WORKSPACE_ROOT):
     workspace_root = Path(workspace_root).resolve()
     packages = {}
-    for name in ("pygame", "torch", "numpy"):
+    for name in ("pygame", "onnxruntime", "torch", "numpy"):
         try:
             module = importlib.import_module(name)
             packages[name] = str(getattr(module, "__version__", "unknown"))

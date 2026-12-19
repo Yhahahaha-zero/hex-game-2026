@@ -48,8 +48,9 @@ CNAMES = {RED: "红方", BLUE: "蓝方"}
 AI_DIFFICULTIES = (
     ("easy", "入门", "基础规则 · 即时响应"),
     ("medium", "进阶", "战术启发 · 快速对弈"),
-    ("competition", "强手(竞赛)", "Hybrid-RAVE · 200ms 竞赛基线"),
-    ("master", "大师(长考)", "Hybrid-RAVE · 800ms + 后台预思考"),
+    ("competition", "竞赛", "12t Shared-Tree · 200ms + HexNetV6 ONNX"),
+    ("master", "大师", "12t Shared-Tree · 800ms + 12s 预思考 + 价值前瞻"),
+    ("pro", "赛场Pro", "无计时顶配 · 2000ms + 30s 预思考 + H-Search 25ms"),
 )
 FONT_DIR = r"C:\Windows\Fonts"
 FONT_NAMES = {
@@ -167,6 +168,9 @@ class HexGame:
         self._ponder_cancel = None
         self._ponder_board_hash = None
         self.ai_difficulty = "competition"
+        if (self.competition_profile
+                and float(self.competition_profile.get("search_time_limit_ms", 0) or 0) >= 1500):
+            self.ai_difficulty = "pro"
         self.difficulty_buttons = []
         self.last_search_stats = ()
         self._last_nonempty_search_stats = ()
@@ -451,7 +455,7 @@ class HexGame:
                 or self.mode not in (GameMode.HUMAN_RED_VS_AI, GameMode.HUMAN_BLUE_VS_AI)
                 or not self.is_human_turn()
                 or not self.board.history
-                or self.ai_difficulty not in ("competition", "master")):
+                or self.ai_difficulty not in ("competition", "master", "pro")):
             if self._ponder_thread is not None:
                 self._stop_pondering()
             return
@@ -467,7 +471,10 @@ class HexGame:
         snapshot = self.board.clone()
         player_to_move = self.engine.current_color
         cancel_event = threading.Event()
-        max_sec = 8.0 if self.ai_difficulty == "master" else 4.0
+        max_sec = (
+            30.0 if self.ai_difficulty == "pro"
+            else (12.0 if self.ai_difficulty == "master" else 6.0)
+        )
         thread = threading.Thread(
             target=target.ponder,
             args=(snapshot, player_to_move, cancel_event, max_sec),
@@ -519,11 +526,13 @@ class HexGame:
         if difficulty == "master":
             def _load_master():
                 from ai.hybrid_ai import HybridAI
+                from ai.native_mcts import NativeSearchConfig
                 base_seed = (self.competition_profile or {}).get("random_seed", 20261025)
                 ai = HybridAI(
                     time_limit=0.80,
                     seed=int(base_seed) + seed_offset,
                     candidate_limit=56,
+                    native_config=NativeSearchConfig(vc_time_ms=15.0),
                 )
                 ai.name = "HybridAI·大师"
                 profile = dict(self.competition_profile or {})
@@ -534,6 +543,33 @@ class HexGame:
                 setattr(ai, "competition_profile", profile)
                 return ai, None
             return _load_master
+        if difficulty == "pro":
+            def _load_pro():
+                from ai.hybrid_ai import HybridAI
+                from ai.native_mcts import NativeSearchConfig
+                base_seed = (self.competition_profile or {}).get("random_seed", 20261219)
+                ai = HybridAI(
+                    time_limit=2.00,
+                    seed=int(base_seed) + seed_offset,
+                    candidate_limit=60,
+                    native_config=NativeSearchConfig(
+                        num_threads=12,
+                        use_shared_tree=True,
+                        use_hsearch_vc=True,
+                        use_inferior_fill=True,
+                        vc_time_ms=25.0,
+                    ),
+                )
+                ai.name = "HybridAI·赛场Pro"
+                profile = dict(self.competition_profile or {})
+                profile["profile_name"] = "unlimited-pro-2000ms"
+                profile["ai_engine"] = "hybrid"
+                profile["memory_mode"] = "off"
+                profile["search_time_limit_ms"] = 2000
+                profile["hard_move_limit_ms"] = 5000
+                setattr(ai, "competition_profile", profile)
+                return ai, None
+            return _load_pro
         return None
 
     def _cancel_ai_worker(self, timeout=0.6):
@@ -1611,6 +1647,18 @@ class HexGame:
         search_ms = int(float(profile.get("search_time_limit_ms", 0) or 0))
         hard_ms = int(float(profile.get("hard_move_limit_ms", 0) or 0))
         ai_name = self.last_ai_name or engine
+        exp_meta = {}
+        if isinstance(self.last_ai_explanation, dict):
+            exp_meta = dict(self.last_ai_explanation.get("metadata") or {})
+        prior_tag = exp_meta.get("prior_backend")
+        if not prior_tag:
+            inner = self._unwrap_ai()
+            prior_tag = getattr(inner, "_active_prior_backend", None)
+        threads_tag = exp_meta.get("threads_used")
+        if prior_tag == "v6-onnx":
+            model_line = f"HexNetV6 ONNX · {threads_tag or 12}t Shared-Tree"
+        else:
+            model_line = f"mem {mode} · model {model_hash}"
         detail = str(dynamic or "").replace("\n", " · ")
         warning = str(self.competition_profile_warning or "").strip()
         if warning:
@@ -1618,7 +1666,7 @@ class HexGame:
         return [
             f"AI {ai_name} · {engine}",
             profile_name,
-            f"mem {mode} · model {model_hash}",
+            model_line,
             f"S {search_ms} / H {hard_ms} ms" + (f" · {detail}" if detail else ""),
         ]
     def _panel_status(self):

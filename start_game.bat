@@ -8,11 +8,49 @@ if not exist "hex_game.py" (
     exit /b 1
 )
 
+rem Support --pro flag for no-clock tournament mode (2000ms Shared-Tree 12t + HexNetV6 ONNX)
+set "CHECK_ONLY="
+if /i "%~1"=="--pro" (
+    set "HEX_COMPETITION_PROFILE=%CD%\competition_profile.unlimited_pro.json"
+    echo [INFO] Pro mode enabled: competition_profile.unlimited_pro.json [2000ms / 12t Shared-Tree]
+) else if /i "%~1"=="--check" (
+    set "CHECK_ONLY=1"
+)
+if /i "%~2"=="--check" set "CHECK_ONLY=1"
+
 rem Find the strongest usable Python interpreter:
-rem 1) Prefer an interpreter with BOTH pygame and torch (enables HexNetV5 root prior + C11 MCTS).
-rem 2) Otherwise fall back to .venv or system Python with pygame/pip (pure C11 MCTS).
+rem 1) Prefer an interpreter with pygame + onnxruntime (enables HexNetV6 ONNX + C11 Shared-Tree).
+rem 2) Next prefer pygame + torch (enables HexNetV5 fallback + C11).
+rem 3) Otherwise fall back to .venv or system Python with pygame/pip (pure C11 MCTS).
 set "PYTHON_EXE="
 set "PYTHON_ARGS="
+if exist ".venv\Scripts\python.exe" (
+    "%CD%\.venv\Scripts\python.exe" -c "import pygame, onnxruntime" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+)
+
+for /f "delims=" %%P in ('where py 2^>nul') do (
+    "%%~P" -3 -c "import pygame, onnxruntime" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%%~P"
+        set "PYTHON_ARGS=-3"
+        goto :python_found
+    )
+)
+
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    "%%~P" -c "import pygame, onnxruntime" >nul 2>nul
+    if not errorlevel 1 (
+        set "PYTHON_EXE=%%~P"
+        set "PYTHON_ARGS="
+        goto :python_found
+    )
+)
+
 if exist ".venv\Scripts\python.exe" (
     "%CD%\.venv\Scripts\python.exe" -c "import pygame, torch" >nul 2>nul
     if not errorlevel 1 (
@@ -98,15 +136,16 @@ exit /b 1
 :python_found
 "%PYTHON_EXE%" %PYTHON_ARGS% -c "import sys; print('[INFO] Python', sys.version.split()[0], 'at', sys.executable)"
 
-if /i "%~1"=="--check" (
+if defined CHECK_ONLY (
     "%PYTHON_EXE%" %PYTHON_ARGS% -c "import pygame; print('[OK] pygame', pygame.version.ver)" 2>nul
     if errorlevel 1 (
         echo [INFO] pygame is not installed. A normal launch will install it.
         exit /b 1
     )
+    "%PYTHON_EXE%" %PYTHON_ARGS% -B -c "import onnxruntime as ort; print('[OK] onnxruntime', ort.__version__)" 2>nul
     "%PYTHON_EXE%" %PYTHON_ARGS% -B -c "from ai.competition_config import load_competition_settings; s=load_competition_settings(); print('[OK] competition profile', s.profile_name, s.ai_engine, s.search_time_limit_ms, s.hard_move_limit_ms)"
     if errorlevel 1 (
-        echo [ERROR] competition_profile.json is invalid.
+        echo [ERROR] competition profile is invalid.
         exit /b 1
     )
     echo [OK] Launcher environment check completed.

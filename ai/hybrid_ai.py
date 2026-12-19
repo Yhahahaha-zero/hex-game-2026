@@ -629,10 +629,12 @@ def _widen_node(node):
     return child
 
 
-def _build_root_prior_arrays(ranked_candidates, danger_map=None, neural_probs=None):
+def _build_root_prior_arrays(ranked_candidates, danger_map=None, neural_probs=None,
+                             child_values=None):
     """生成供 C 核心 MCTS 与 Python 核心共用的候选着法、胜率先验与归一化概率数组。"""
     danger_map = danger_map or {}
     neural_probs = neural_probs or {}
+    child_values = child_values or {}
     cand_moves = []
     cand_priors = []
     cand_probs = []
@@ -658,6 +660,9 @@ def _build_root_prior_arrays(ranked_candidates, danger_map=None, neural_probs=No
             else:
                 prior_prob = heur_p
                 weight = 0.15 + norm
+            if move in child_values:
+                v_win = max(0.12, min(0.88, float(child_values[move])))
+                prior_prob = 0.55 * prior_prob + 0.45 * v_win
         cand_moves.append(move)
         cand_priors.append(prior_prob)
         raw_weights.append(weight)
@@ -893,13 +898,23 @@ class HybridAI:
 
     def __init__(self, time_limit=0.20, seed=None, candidate_limit=52,
                  use_neural_prior=True, use_native=True, native_config=None,
-                 use_vc_win=True):
+                 use_vc_win=True, prior_backend="auto", prior_onnx_path=None,
+                 use_value_lookahead=None, value_lookahead_top_k=8):
         self.time_limit = max(0.08, float(time_limit))
         self.time_limit_ms = int(self.time_limit * 1000)
         self.candidate_limit = max(20, int(candidate_limit))
         self.seed = seed
         self.use_neural_prior = bool(use_neural_prior)
         self.use_vc_win = bool(use_vc_win)
+        self.prior_backend = str(prior_backend or "auto").strip().lower()
+        self.prior_onnx_path = prior_onnx_path
+        self.use_value_lookahead = (
+            (self.time_limit >= 1.50) if use_value_lookahead is None
+            else bool(use_value_lookahead)
+        )
+        self.value_lookahead_top_k = max(2, int(value_lookahead_top_k))
+        self._active_prior_backend = None
+        self._last_root_value = None
         self.native_config = native_config or NativeSearchConfig()
         self._native = None
         if use_native and is_native_available():
@@ -908,7 +923,16 @@ class HybridAI:
             except Exception:
                 self._native = None
         if self.use_neural_prior:
-            _get_neural_prior_model()
+            if self.prior_backend in ("auto", "v6"):
+                from ai.prior_v6 import get_v6_onnx_session
+                if get_v6_onnx_session(self.prior_onnx_path) is not None:
+                    self._active_prior_backend = "v6-onnx"
+                else:
+                    _get_neural_prior_model()
+                    self._active_prior_backend = "v5-pt"
+            else:
+                _get_neural_prior_model()
+                self._active_prior_backend = "v5-pt"
         self.rng = random.Random(seed)
         self._cancel_event = None
         self.last_explanation = None
@@ -990,6 +1014,31 @@ class HybridAI:
             self._cached_history = tuple(board.history)
             self._cached_player = player
 
+    def _get_root_prior_probs(self, board, player):
+        self._last_root_value = None
+        if not self.use_neural_prior:
+            return {}
+        if self.prior_backend in ("auto", "v6"):
+            from ai.prior_v6 import predict_v6_root_policy
+            probs, val = predict_v6_root_policy(board, player, onnx_path=self.prior_onnx_path)
+            if probs:
+                self._active_prior_backend = "v6-onnx"
+                self._last_root_value = val
+                return probs
+        self._active_prior_backend = "v5-pt"
+        return _predict_neural_root_policy(board, player)
+
+    def _get_child_value_priors(self, board, player, search_ranked, remaining_sec):
+        if (not self.use_neural_prior or not self.use_value_lookahead
+                or self._active_prior_backend != "v6-onnx"
+                or remaining_sec < 0.15):
+            return {}
+        from ai.prior_v6 import predict_v6_children_values
+        top_moves = [mv for _, mv in search_ranked[:self.value_lookahead_top_k]]
+        return predict_v6_children_values(
+            board, player, top_moves, onnx_path=self.prior_onnx_path
+        )
+
     def ponder(self, board, player_to_move, cancel_event, max_seconds=6.0):
         """在人类思考期间于后台线程预演 MCTS-RAVE 树，人类落子命中后可直接复用数千次先验模拟。"""
         if player_to_move not in (RED, BLUE) or not board.history:
@@ -1000,10 +1049,7 @@ class HybridAI:
         started = time.perf_counter()
         deadline = started + max(0.05, float(max_seconds))
         dead = dead_cells(board)
-        neural_probs = (
-            _predict_neural_root_policy(board, player_to_move)
-            if self.use_neural_prior else {}
-        )
+        neural_probs = self._get_root_prior_probs(board, player_to_move)
         ranked = _ranked_candidates(
             board, player_to_move, self.candidate_limit,
             dead=dead, neural_probs=neural_probs,
@@ -1166,10 +1212,7 @@ class HybridAI:
                 return move, tactic
 
         dead = dead_cells(board)
-        neural_probs = (
-            _predict_neural_root_policy(board, player)
-            if self.use_neural_prior else {}
-        )
+        neural_probs = self._get_root_prior_probs(board, player)
         ranked = _ranked_candidates(
             board, player, self.candidate_limit,
             dead=dead, neural_probs=neural_probs,
@@ -1229,8 +1272,12 @@ class HybridAI:
             return move, reason
 
         if self._native is not None:
+            child_values = self._get_child_value_priors(
+                board, player, search_ranked, deadline - time.perf_counter()
+            )
             cand_moves, cand_priors, cand_probs = _build_root_prior_arrays(
-                search_ranked, danger_map=danger_map, neural_probs=neural_probs
+                search_ranked, danger_map=danger_map, neural_probs=neural_probs,
+                child_values=child_values,
             )
             remaining_sec = max(0.010, deadline - time.perf_counter())
             move, stats, meta = self._native.search(
@@ -1251,10 +1298,17 @@ class HybridAI:
                 new_iters = int(meta.get("iterations", 0))
                 reused_visits = int(meta.get("reused_visits", 0))
                 proven = int(meta.get("proven_winner", 0)) == player
-                if proven:
+                vc_flags = int(meta.get("vc_flags", 0))
+                threads_used = int(meta.get("threads_used", 1))
+                mustplay_size = int(meta.get("mustplay_size", 0))
+                if vc_flags & 1:
+                    reason = "H-Search 虚连接必胜"
+                elif proven:
                     reason = f"RAVE 算杀必胜 {total_sims}次"
                 else:
                     reason = f"Hybrid RAVE {total_sims}次"
+                if vc_flags & 2:
+                    reason += f" · Mustplay({mustplay_size})"
                 if danger_found:
                     reason += " · 双威胁规避"
                 self._publish_explanation(
@@ -1269,8 +1323,18 @@ class HybridAI:
                         "reused_visits": reused_visits,
                         "proven_win": proven,
                         "danger_found": danger_found,
-                        "dead_pruned": len(dead),
+                        "dead_pruned": max(len(dead), int(meta.get("dead_count", 0))),
                         "neural_prior_used": bool(neural_probs),
+                        "prior_backend": self._active_prior_backend if neural_probs else None,
+                        "neural_root_value": (
+                            round(float(self._last_root_value), 4)
+                            if self._last_root_value is not None else None
+                        ),
+                        "value_lookahead_count": len(child_values),
+                        "threads_used": threads_used,
+                        "vc_flags": vc_flags,
+                        "mustplay_size": mustplay_size,
+                        "native_abi": 2,
                         "engine": "native-c11",
                     },
                 )
