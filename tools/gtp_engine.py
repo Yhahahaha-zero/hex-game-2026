@@ -32,6 +32,7 @@ SUPPORTED_COMMANDS = (
     "boardsize",
     "clear_board",
     "play",
+    "undo",
     "genmove",
     "reg_genmove",
     "showboard",
@@ -94,12 +95,24 @@ def format_board(board):
 def build_engine(engine_name="hybrid", time_limit=0.20, seed=None,
                  use_neural_prior=True, threads=0, candidate_limit=52,
                  use_hsearch=True, use_inferior=True, prior_backend="auto",
-                 vc_time_ms=10.0, use_shared_tree=True):
+                 vc_time_ms=10.0, use_shared_tree=True, model_path=None,
+                 adaptive_time=False, max_time_limit=8.0):
     name = str(engine_name).strip().lower()
     if name == "basic":
         return BasicAI()
     if name == "strategic":
         return StrategicAI()
+    if name == "gpu":
+        from ai.gpu_puct_ai import GPUPuctAI, PuctSearchConfig
+        return GPUPuctAI(
+            time_limit=time_limit,
+            seed=seed,
+            model_path=model_path,
+            config=PuctSearchConfig(batch_size=48, root_vc_ms=float(vc_time_ms)),
+            adaptive_time=bool(adaptive_time),
+            max_time_limit=float(max_time_limit),
+            use_opening_book=True,
+        )
     if name == "neural":
         from ai.neural_ai import NeuralMCTSAI
         return NeuralMCTSAI(time_limit=time_limit, seed=seed)
@@ -132,10 +145,13 @@ class HexGTPSession:
     def __init__(self, ai=None, engine_name="hybrid", time_limit=0.20,
                  seed=20261219, use_neural_prior=True, threads=0,
                  candidate_limit=52, use_hsearch=True, use_inferior=True,
-                 prior_backend="auto", vc_time_ms=10.0, use_shared_tree=True):
+                 prior_backend="auto", vc_time_ms=10.0, use_shared_tree=True,
+                 model_path=None, allow_swap=False, adaptive_time=False,
+                 max_time_limit=8.0):
         self.board = HexBoard()
         self.engine_name = engine_name
         self.default_time_limit = float(time_limit)
+        self.allow_swap = bool(allow_swap)
         self.ai = ai if ai is not None else build_engine(
             engine_name=engine_name,
             time_limit=time_limit,
@@ -148,6 +164,9 @@ class HexGTPSession:
             prior_backend=prior_backend,
             vc_time_ms=vc_time_ms,
             use_shared_tree=use_shared_tree,
+            model_path=model_path,
+            adaptive_time=adaptive_time,
+            max_time_limit=max_time_limit,
         )
         self.swapped = False
         self.main_time = 0.0
@@ -163,6 +182,20 @@ class HexGTPSession:
         self.swapped = False
         if hasattr(self.ai, "reset_tree"):
             self.ai.reset_tree()
+
+    def _undo_move(self):
+        if not self.board.history:
+            return False
+        kept = list(self.board.history[:-1])
+        new_board = HexBoard()
+        for q, r, clr in kept:
+            new_board.place(q, r, clr)
+        self.board = new_board
+        if not kept:
+            self.swapped = False
+        if hasattr(self.ai, "reset_tree"):
+            self.ai.reset_tree()
+        return True
 
     def _swap_board(self):
         if len(self.board.history) != 1:
@@ -239,6 +272,10 @@ class HexGTPSession:
             if not self._swap_board():
                 return err("cannot swap")
             return ok()
+        if cmd == "undo":
+            if not self._undo_move():
+                return err("cannot undo")
+            return ok()
         if cmd == "showboard":
             return ok("\n" + format_board(self.board))
         if cmd == "time_settings":
@@ -295,6 +332,15 @@ class HexGTPSession:
                 return ok("resign")
             if not self.board.legal_moves():
                 return ok("resign")
+            if (self.allow_swap and not self.swapped and color == BLUE
+                    and len(self.board.history) == 1):
+                from ai.opening_book import should_swap_first_move
+                fq, fr, _ = self.board.history[0]
+                if should_swap_first_move(fq, fr):
+                    if cmd == "genmove":
+                        self._swap_board()
+                    self._last_info = f"swap-pieces (after {cell_name(fq, fr)})"
+                    return ok("swap-pieces")
             old_limit = getattr(self.ai, "time_limit", None)
             try:
                 if old_limit is not None and self.time_left.get(color) is not None:
@@ -315,7 +361,7 @@ class HexGTPSession:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="HexGame2026 GTP/HTP bridge")
-    parser.add_argument("--engine", default="hybrid", choices=("hybrid", "strategic", "basic", "neural"))
+    parser.add_argument("--engine", default="hybrid", choices=("hybrid", "gpu", "strategic", "basic", "neural"))
     parser.add_argument("--time-limit", type=float, default=0.50)
     parser.add_argument("--threads", type=int, default=0, help="0=auto optimal threads")
     parser.add_argument("--candidate-limit", type=int, default=56)
@@ -323,11 +369,16 @@ def main(argv=None):
     parser.add_argument("--no-nn", action="store_true")
     parser.add_argument("--no-hsearch", action="store_true")
     parser.add_argument("--no-inferior", action="store_true")
-    parser.add_argument("--pro", action="store_true", help="No-clock Ultra 9 tournament preset (2.0s, 12t Shared-Tree, vc 25ms)")
+    parser.add_argument("--pro", action="store_true", help="No-clock tournament preset (GPU: 3-8s adaptive; CPU: 2.0s 12t)")
     parser.add_argument("--prior-backend", default="auto", choices=("auto", "v5", "v6"))
+    parser.add_argument("--model", default=None, help="Optional checkpoint path for --engine gpu")
+    parser.add_argument("--allow-swap", action="store_true", help="Enable Pie rule swap-pieces on ply 1 for BLUE")
+    parser.add_argument("--adaptive", action="store_true", help="Enable adaptive time extension for --engine gpu")
     args = parser.parse_args(argv)
 
-    time_limit = 2.0 if args.pro else args.time_limit
+    is_gpu = args.engine == "gpu"
+    time_limit = (3.0 if is_gpu else 2.0) if args.pro else args.time_limit
+    adaptive_time = bool(args.adaptive or (is_gpu and args.pro))
     threads = 12 if (args.pro and args.threads == 0) else args.threads
     cand_limit = 60 if args.pro else args.candidate_limit
     vc_ms = 25.0 if args.pro else 10.0
@@ -344,6 +395,10 @@ def main(argv=None):
         prior_backend=args.prior_backend,
         vc_time_ms=vc_ms,
         use_shared_tree=True,
+        model_path=args.model,
+        allow_swap=args.allow_swap,
+        adaptive_time=adaptive_time,
+        max_time_limit=8.0,
     )
     try:
         for raw in sys.stdin:

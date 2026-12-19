@@ -71,6 +71,9 @@ def _selected_assets(workspace_root):
         common_config,
         models_root / "hex_model_v6.onnx",
         models_root / "hex_model_v6.onnx.data",
+        models_root / "hex_model_v6.pt",
+        models_root / "hex_model_v7.pt",
+        models_root / "hex_model_v7.onnx",
     ):
         if path.is_file():
             assets.append(path)
@@ -84,6 +87,7 @@ def _demo_code_files(workspace_root):
         "hex_ai.py", "game_mode.py", "game_timer.py", "game_records.py",
         "report_export.py", "hex_notation.py", "start_game.bat",
         "competition_profile.json", "competition_profile.unlimited_pro.json",
+        "competition_profile.gpu_worldclass.json",
         "requirements.txt", "requirements-ai.txt", "requirements-dev.txt",
         "pyproject.toml",
     }
@@ -91,8 +95,10 @@ def _demo_code_files(workspace_root):
         "__init__.py", "explanation.py", "evaluation.py", "tactics.py",
         "encode.py", "encode_v6.py", "hybrid_ai.py", "strategic_ai.py",
         "neural_ai.py", "ai_factory.py", "competition_config.py",
-        "mcts.py", "model_v5.py", "model_v6.py", "prior_v6.py",
+        "mcts.py", "model_v5.py", "model_v6.py", "model_v7.py", "prior_v6.py",
         "native_mcts.py", "hex_mcts_core.dll", "hex_mcts_core.c", "hex_vc.h",
+        "hex_encode_c.h", "hex_puct_core.dll", "hex_puct_core.c",
+        "gpu_puct_ai.py", "opening_book.py",
         "search_result.py", "worker.py",
     }
     files = []
@@ -110,7 +116,10 @@ def _demo_code_files(workspace_root):
     files.extend(
         path for path in memory_root.glob("*.py") if path.is_file()
     )
-    for name in ("__init__.py", "check_model.py", "gtp_engine.py", "tactical_suite.py"):
+    for name in (
+        "__init__.py", "check_model.py", "gtp_engine.py",
+        "gtp_arena.py", "tactical_suite.py", "selfplay_rl.py",
+    ):
         path = code_root / "tools" / name
         if path.is_file():
             files.append(path)

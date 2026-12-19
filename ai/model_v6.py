@@ -29,7 +29,20 @@ class HexConv2d(nn.Conv2d):
         mask[0, 0, 2, 2] = 0.0
         self.register_buffer("hex_mask", mask)
 
+    def fuse_hex_mask_for_eval(self):
+        """Zero unused 3x3 corners in-place once for pure inference (avoids per-batch weight*mask)."""
+        with torch.no_grad():
+            self.weight.mul_(self.hex_mask)
+        self._eval_mask_fused = True
+
+    def train(self, mode=True):
+        if mode:
+            self._eval_mask_fused = False
+        return super().train(mode)
+
     def forward(self, x):
+        if not self.training and getattr(self, "_eval_mask_fused", False):
+            return F.conv2d(x, self.weight, self.bias, self.stride, self.padding)
         return F.conv2d(x, self.weight * self.hex_mask, self.bias, self.stride, self.padding)
 
 

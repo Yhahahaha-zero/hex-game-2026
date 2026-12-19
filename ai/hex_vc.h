@@ -22,7 +22,7 @@
 #include <string.h>
 
 #define VC_MAX_NODES 128
-#define VC_MAX_LIST 4
+#define VC_MAX_LIST 8
 
 typedef struct {
     uint64_t lo;
@@ -32,6 +32,10 @@ typedef struct {
 static inline Bit121 b121_zero(void) {
     Bit121 r = {0ULL, 0ULL};
     return r;
+}
+
+static inline int b121_is_zero(Bit121 a) {
+    return (a.lo | a.hi) == 0ULL;
 }
 
 static inline int b121_test(Bit121 a, int idx) {
@@ -459,20 +463,35 @@ static VCResult hex_vc_solve(VCWorkspace *ws,
             }
         }
 
-        /* Step C: Disjoint 2-way OR rule: SC(u, v, C1) + SC(u, v, C2) -> VC(u, v, C1|C2) */
+        /* Step C: Disjoint 2-way OR rule + exact 3-way OR rule (C1 & C2 & C3 == 0) */
         for (int u = 0; u < NS; u++) {
             for (int v = u + 1; v < N; v++) {
                 const VCList *sl = &ws->sc[u][v];
                 if (sl->count < 2) continue;
                 int max_sz = (v < NS) ? 16 : 6;
-                for (int a = 0; a < (int)sl->count; a++) {
+                int sc_n = (int)sl->count;
+                for (int a = 0; a < sc_n; a++) {
                     Bit121 c1 = sl->carriers[a];
-                    for (int b = a + 1; b < (int)sl->count; b++) {
+                    for (int b = a + 1; b < sc_n; b++) {
                         Bit121 c2 = sl->carriers[b];
-                        if (!b121_disjoint(c1, c2)) continue;
-                        Bit121 uni = b121_or(c1, c2);
-                        if (b121_popcount(uni) > max_sz) continue;
-                        if (vc_add_vc(ws, u, v, uni)) changed = 1;
+                        Bit121 i12 = b121_and(c1, c2);
+                        if (b121_is_zero(i12)) {
+                            Bit121 uni = b121_or(c1, c2);
+                            if (b121_popcount(uni) <= max_sz) {
+                                if (vc_add_vc(ws, u, v, uni)) changed = 1;
+                            }
+                        } else if (v < NS && sc_n >= 3) {
+                            /* 3-way OR: if C1 & C2 & C3 == 0, any opponent move misses at least one SC */
+                            for (int d = b + 1; d < sc_n; d++) {
+                                Bit121 c3 = sl->carriers[d];
+                                if (b121_disjoint(i12, c3)) {
+                                    Bit121 uni = b121_or(b121_or(c1, c2), c3);
+                                    if (b121_popcount(uni) <= 14) {
+                                        if (vc_add_vc(ws, u, v, uni)) changed = 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

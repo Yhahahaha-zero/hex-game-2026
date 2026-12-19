@@ -127,6 +127,21 @@ def create_competition_ai(engine=None, *, settings=None):
             )
 
     if engine == "hybrid":
+        if "gpu" in str(settings.profile_name or "").lower():
+            try:
+                from ai.gpu_puct_ai import GPUPuctAI, PuctSearchConfig, is_gpu_puct_available
+                if is_gpu_puct_available():
+                    ai = GPUPuctAI(
+                        time_limit=time_limit_seconds,
+                        seed=settings.random_seed,
+                        config=PuctSearchConfig(batch_size=48, root_vc_ms=25.0),
+                        adaptive_time=True,
+                        max_time_limit=max(time_limit_seconds, settings.hard_move_limit_ms / 1000.0),
+                        use_opening_book=True,
+                    )
+                    return _wrap_memory(ai, warning, settings)
+            except Exception:
+                pass
         try:
             from ai.hybrid_ai import HybridAI
             return _wrap_memory(

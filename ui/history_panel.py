@@ -358,7 +358,11 @@ class HistoryPanel:
                 (rect.x + 10, rect.y + 58), (rect.right - 10, rect.y + 58), 1,
             )
 
-            candidates = list(explanation.get("candidates", ()))[:4]
+            meta = explanation.get("metadata") or {}
+            pv_text = str(meta.get("pv_text", "") or "").strip()
+            win_rate = meta.get("root_win_rate")
+            max_cands = 3 if pv_text else 4
+            candidates = list(explanation.get("candidates", ()))[:max_cands]
             if not candidates:
                 self._text(screen, "等待下一步 AI 决策…", (rect.x + 14, rect.y + 72),
                            self.body_font, theme.DIM_CLR)
@@ -418,7 +422,12 @@ class HistoryPanel:
                     self.small_font,
                     theme.TEXT_CLR if idx == 0 else theme.DIM_CLR,
                 )
-                y += 23
+                y += 22 if pv_text else 23
+            if pv_text:
+                wr_tag = f" ({float(win_rate)*100:.0f}%)" if win_rate is not None else ""
+                pv_line = self._fit_text(f"主变 {pv_text}{wr_tag}", self.small_font, rect.w - 24)
+                self._text(screen, pv_line, (rect.x + 14, y + 3),
+                           self.small_font, theme.GOLD_DEEP)
             return
 
         if search_stats:

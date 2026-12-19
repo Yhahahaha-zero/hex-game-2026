@@ -242,10 +242,11 @@ class OverlayRenderer:
             self.blit(prompt, (20, cy), self.game.font_xs,
                       theme.DIM_CLR, anchor="midleft")
 
+        heat_tag = "H 热图:开" if getattr(self.game, "show_ownership", False) else "H 热图"
         shortcuts = (
             "← → 步进 · Tab 切局 · Esc 退出复盘"
             if replay_mode else
-            "输坐标(6F+Enter) · Ctrl+Z 悔棋 · C 配色 · F5 复盘 · F6 分析"
+            f"输坐标(6F+Enter) · Ctrl+Z 悔棋 · C 配色 · {heat_tag} · F5 复盘"
         )
         self.blit(shortcuts, (BOARD_W - 18, cy),
                   self.game.font_xs, theme.DIM_CLR, anchor="midright")
@@ -358,6 +359,8 @@ class OverlayRenderer:
             hovered = pill.collidepoint(mouse)
             if selected:
                 selected_desc = desc
+                if key == "pro" and getattr(self.game, "gpu_puct_ready", False):
+                    selected_desc = "RTX 5060 GPU-PUCT · 3–8s 自适应 + 60s 预思考 + HexNetV7 + H-Search"
                 fill, border, txt_clr = theme.GOLD_DEEP, theme.GOLD_DEEP, theme.WHITE
             elif hovered:
                 fill, border, txt_clr = theme.GOLD_SOFT, theme.GOLD_DEEP, theme.TEXT_CLR

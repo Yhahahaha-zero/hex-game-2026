@@ -443,15 +443,20 @@ class UITest(unittest.TestCase):
         self.assertIsNotNone(pro_loader)
         pro_ai, _ = pro_loader()
         try:
-            self.assertAlmostEqual(pro_ai.time_limit, 2.00, places=2)
-            self.assertEqual(pro_ai.candidate_limit, 60)
-            self.assertTrue(pro_ai.use_value_lookahead)
             game.ai = pro_ai
             game.competition_profile = getattr(pro_ai, "competition_profile", None)
             status_lines = game._competition_status_lines()
-            self.assertIn("2000", status_lines[3])
-            if getattr(pro_ai, "_active_prior_backend", None) == "v6-onnx":
-                self.assertIn("HexNetV6 ONNX", status_lines[2])
+            if getattr(pro_ai, "using_gpu_puct", False):
+                self.assertGreaterEqual(pro_ai.time_limit, 2.00)
+                self.assertTrue(pro_ai.adaptive_time)
+                self.assertIn("RTX5060 GPU-PUCT", status_lines[2])
+            else:
+                self.assertAlmostEqual(pro_ai.time_limit, 2.00, places=2)
+                self.assertEqual(pro_ai.candidate_limit, 60)
+                self.assertTrue(pro_ai.use_value_lookahead)
+                self.assertIn("2000", status_lines[3])
+                if getattr(pro_ai, "_active_prior_backend", None) == "v6-onnx":
+                    self.assertIn("HexNetV6 ONNX", status_lines[2])
         finally:
             pro_ai.close()
 

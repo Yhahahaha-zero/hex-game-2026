@@ -167,8 +167,138 @@ def _build_puzzles():
     ]
 
 
-def evaluate_suite(ai, out_path=None):
+def _build_master_extra_puzzles():
+    """Additional 14 master-tier tactical puzzles (symmetries, IV-templates, corners, ladders, VC)."""
+    return [
+        {
+            "id": "win_corner_bottom_right_red",
+            "category": "corner_topology",
+            "to_move": RED,
+            "red": [(10, r) for r in range(10)],
+            "blue": [(5, 5), (4, 5), (6, 4), (3, 6)],
+            "expected": [(9, 10), (10, 10)],
+        },
+        {
+            "id": "win_corner_bottom_left_blue",
+            "category": "corner_topology",
+            "to_move": BLUE,
+            "red": [(5, 5), (5, 4), (4, 6), (6, 3)],
+            "blue": [(q, 10) for q in range(1, 11)],
+            "expected": [(0, 10)],
+        },
+        {
+            "id": "block_blue_2row_right_edge",
+            "category": "edge2_template",
+            "to_move": BLUE,
+            "red": [(10, 5), (5, 0), (5, 1), (5, 2)],
+            "blue": [(q, 5) for q in range(0, 10)],
+            "expected": [(10, 4)],
+        },
+        {
+            "id": "save_2row_bottom_edge_red",
+            "category": "edge2_template",
+            "to_move": RED,
+            "red": [(5, r) for r in range(10)],
+            "blue": [(5, 10), (0, 5), (1, 5), (2, 5)],
+            "expected": [(4, 10)],
+        },
+        {
+            "id": "save_stone_bridge_blue_mid",
+            "category": "bridge_save",
+            "to_move": BLUE,
+            "red": [(5, 4), (2, 0), (2, 1), (2, 2), (2, 3)],
+            "blue": [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5),
+                     (6, 4), (7, 4), (8, 4), (9, 4), (10, 4)],
+            "expected": [(5, 5)],
+        },
+        {
+            "id": "blue_double_threat_create",
+            "category": "double_threat",
+            "to_move": BLUE,
+            # Transpose of RED double_threat_board: (q,r) -> (r,q)
+            "red": [],
+            "blue": [(10, 2), (0, 8), (1, 7), (3, 6), (5, 6),
+                     (6, 6), (7, 5), (8, 3), (8, 4), (9, 2)],
+            "expected": [(4, 6)],
+        },
+        {
+            "id": "red_avoid_blue_double_threat",
+            "category": "double_threat_defense",
+            "to_move": RED,
+            "red": [],
+            "blue": [(10, 2), (0, 8), (1, 7), (3, 6), (5, 6),
+                     (6, 6), (7, 5), (8, 3), (8, 4), (9, 2)],
+            "expected": [(4, 6)],
+        },
+        {
+            "id": "avoid_dead_cell_edge_trap",
+            "category": "inferior_cells",
+            "to_move": BLUE,
+            # (5,0) touches top edge (2 RED), plus RED at (4,1) and (5,1) -> 4 contiguous RED -> dead!
+            "red": [(4, 1), (5, 1), (4, 0), (6, 0)],
+            "blue": [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (6, 5), (7, 5), (8, 5), (9, 5)],
+            "forbidden": [(5, 0)],
+        },
+        {
+            "id": "blue_3row_wing_left",
+            "category": "edge3_template",
+            "to_move": BLUE,
+            "red": [(1, 5), (5, 0), (5, 1), (5, 2)],
+            "blue": [(q, 5) for q in range(2, 11)],
+            "expected": [(1, 6), (0, 6), (0, 5), (0, 7)],
+        },
+        {
+            "id": "blue_3row_ziggurat_center",
+            "category": "edge3_ziggurat",
+            "to_move": BLUE,
+            "red": [(0, 6), (5, 0), (5, 1), (5, 2)],
+            "blue": [(q, 5) for q in range(2, 11)],
+            "expected": [(1, 5), (1, 6), (1, 4), (1, 7)],
+        },
+        {
+            "id": "red_4row_template_approach",
+            "category": "edge4_template",
+            "to_move": RED,
+            "red": [(5, r) for r in range(3, 11)],
+            "blue": [(0, 5), (1, 5), (2, 5), (8, 5), (9, 5)],
+            # Pushing onto row 1/2 connects via 2-row/3-row template cleanly
+            "expected": [(5, 1), (6, 1), (7, 1), (5, 2), (6, 2), (4, 2)],
+        },
+        {
+            "id": "blue_vc_three_bridge_chain",
+            "category": "vc_pairing",
+            "to_move": BLUE,
+            # Transpose of RED pairing chain
+            "red": [(3, 0), (3, 1), (5, 8), (5, 9), (7, 7)],
+            "blue": [(0, 5), (1, 5), (2, 5), (4, 4), (6, 3), (8, 2), (10, 2)],
+            "expected": [(9, 2), (9, 1), (9, 3), (3, 4), (3, 5), (5, 3), (5, 4), (7, 2), (7, 3)],
+        },
+        {
+            "id": "ladder_breaker_center_red",
+            "category": "ladder",
+            "to_move": RED,
+            # Blue running ladder along top edge; RED plays ahead to break it
+            "red": [(2, 1), (3, 1), (4, 1), (5, 5), (5, 6)],
+            "blue": [(2, 0), (3, 0), (4, 0), (5, 0)],
+            "expected": [(5, 1), (6, 1), (6, 0), (7, 0), (5, 2), (6, 2), (7, 1), (7, 2), (6, 3), (8, 1), (8, 2)],
+        },
+        {
+            "id": "mustplay_defense_two_bridge_threat",
+            "category": "vc_defense",
+            "to_move": BLUE,
+            # RED has (5,0)-(5,5) and (4,7)-(4,10), threatening bridge completion at (4,6)/(5,6)
+            "red": [(5, 0), (5, 1), (5, 2), (5, 3), (5, 4), (5, 5),
+                    (4, 7), (4, 8), (4, 9), (4, 10)],
+            "blue": [(0, 5), (1, 5), (2, 5), (7, 5), (8, 5), (9, 5)],
+            "expected": [(4, 6), (5, 6), (3, 6), (6, 5), (6, 6)],
+        },
+    ]
+
+
+def evaluate_suite(ai, out_path=None, suite="standard"):
     puzzles = _build_puzzles()
+    if suite == "master":
+        puzzles = puzzles + _build_master_extra_puzzles()
     results = []
     passed = 0
     for pz in puzzles:
@@ -219,20 +349,33 @@ def main(argv=None):
     parser.add_argument("--time-limit", type=float, default=0.20)
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--no-nn", action="store_true")
+    parser.add_argument("--engine", choices=("hybrid", "gpu"), default="hybrid")
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--suite", choices=("standard", "master"), default="standard")
     parser.add_argument("--out", default=str(WORKSPACE_ROOT / "evaluation" / "puzzles" / "latest_tactical_results.json"))
     args = parser.parse_args(argv)
 
-    cfg = NativeSearchConfig()
-    if hasattr(cfg, "num_threads"):
-        cfg = NativeSearchConfig(num_threads=args.threads)
-    ai = HybridAI(
-        time_limit=args.time_limit,
-        seed=20261219,
-        use_neural_prior=not args.no_nn,
-        native_config=cfg,
-    )
+    if args.engine == "gpu":
+        from ai.gpu_puct_ai import GPUPuctAI, PuctSearchConfig
+        ai = GPUPuctAI(
+            time_limit=args.time_limit,
+            seed=20261219,
+            model_path=args.model,
+            config=PuctSearchConfig(batch_size=32, root_vc_ms=20.0),
+            use_opening_book=False,
+        )
+    else:
+        cfg = NativeSearchConfig()
+        if hasattr(cfg, "num_threads"):
+            cfg = NativeSearchConfig(num_threads=args.threads)
+        ai = HybridAI(
+            time_limit=args.time_limit,
+            seed=20261219,
+            use_neural_prior=not args.no_nn,
+            native_config=cfg,
+        )
     try:
-        summary = evaluate_suite(ai, out_path=args.out)
+        summary = evaluate_suite(ai, out_path=args.out, suite=args.suite)
     finally:
         ai.close()
     print(f"Tactical suite: {summary['passed']}/{summary['total']} ({summary['pass_rate']*100:.1f}%), avg {summary['avg_ms']:.1f} ms")

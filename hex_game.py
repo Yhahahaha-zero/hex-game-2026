@@ -106,6 +106,13 @@ class HexGame:
         self.font_l = get_font(40, bold=True)
         self.font_xl = get_font(52, bold=True)
         self.colorblind = False
+        self.show_ownership = False
+        self.last_ownership = None
+        try:
+            from ai.gpu_puct_ai import is_gpu_puct_available
+            self.gpu_puct_ready = bool(is_gpu_puct_available())
+        except Exception:
+            self.gpu_puct_ready = False
         self.renderer = BoardRenderer(self.font_s)
         self.history_panel = HistoryPanel()
         self.history_panel.set_fonts(self.font_m, self.font_xs, self.font_xxs)
@@ -171,11 +178,14 @@ class HexGame:
         if (self.competition_profile
                 and float(self.competition_profile.get("search_time_limit_ms", 0) or 0) >= 1500):
             self.ai_difficulty = "pro"
+            if self.gpu_puct_ready:
+                self.last_ai_name = "GPUPuctAI"
         self.difficulty_buttons = []
         self.last_search_stats = ()
         self._last_nonempty_search_stats = ()
         self.last_ai_explanation = None
         self.last_ai_move = None
+        self.last_ownership = None
         self.coord_input = ""
         self.coord_error = ""
         self.pending_elapsed_ms = 0.0
@@ -472,8 +482,9 @@ class HexGame:
         player_to_move = self.engine.current_color
         cancel_event = threading.Event()
         max_sec = (
-            30.0 if self.ai_difficulty == "pro"
-            else (12.0 if self.ai_difficulty == "master" else 6.0)
+            60.0 if (self.ai_difficulty == "pro" and getattr(target, "using_gpu_puct", False))
+            else (30.0 if self.ai_difficulty == "pro"
+                  else (12.0 if self.ai_difficulty == "master" else 6.0))
         )
         thread = threading.Thread(
             target=target.ponder,
@@ -545,9 +556,32 @@ class HexGame:
             return _load_master
         if difficulty == "pro":
             def _load_pro():
+                base_seed = (self.competition_profile or {}).get("random_seed", 20261219)
+                try:
+                    from ai.gpu_puct_ai import GPUPuctAI, PuctSearchConfig, is_gpu_puct_available
+                    if is_gpu_puct_available():
+                        t_ms = float((self.competition_profile or {}).get("search_time_limit_ms", 3000) or 3000)
+                        t_sec = max(2.0, min(6.0, t_ms / 1000.0))
+                        ai = GPUPuctAI(
+                            time_limit=t_sec,
+                            seed=int(base_seed) + seed_offset,
+                            config=PuctSearchConfig(batch_size=48, root_vc_ms=25.0),
+                            adaptive_time=True,
+                            max_time_limit=8.0,
+                            use_opening_book=True,
+                        )
+                        profile = dict(self.competition_profile or {})
+                        profile["profile_name"] = "worldclass-rtx5060-puct"
+                        profile["ai_engine"] = "gpu-puct"
+                        profile["memory_mode"] = "off"
+                        profile["search_time_limit_ms"] = int(t_sec * 1000)
+                        profile["hard_move_limit_ms"] = 8000
+                        setattr(ai, "competition_profile", profile)
+                        return ai, None
+                except Exception:
+                    pass
                 from ai.hybrid_ai import HybridAI
                 from ai.native_mcts import NativeSearchConfig
-                base_seed = (self.competition_profile or {}).get("random_seed", 20261219)
                 ai = HybridAI(
                     time_limit=2.00,
                     seed=int(base_seed) + seed_offset,
@@ -623,6 +657,7 @@ class HexGame:
         self._last_nonempty_search_stats = ()
         self.last_ai_explanation = None
         self.last_ai_move = None
+        self.last_ownership = None
         self.coord_input = ""
         self.coord_error = ""
         self._pending_memory_trace = None
@@ -1354,6 +1389,10 @@ class HexGame:
         if stats:
             self._last_nonempty_search_stats = stats
         self.last_ai_explanation = result.explanation
+        inner_ai = self._unwrap_ai(result.ai) if result.ai is not None else self._unwrap_ai()
+        own = getattr(inner_ai, "last_ownership", None) if inner_ai is not None else None
+        if own is not None:
+            self.last_ownership = own
         if result.fallback_error:
             print(f"[AI] {result.fallback_error}")
             self.ai_status_message = "AI 执行失败"
@@ -1501,6 +1540,15 @@ class HexGame:
                             if self.colorblind else
                             "已恢复普通配色"
                         )
+                    elif event.key == pygame.K_h and not ctrl:
+                        self.show_ownership = not self.show_ownership
+                        self.sound.play("tick")
+                        if self.show_ownership and self.last_ownership is None:
+                            self.panel_message = "领地热图已开启（GPU-PUCT 落子后显示）"
+                        elif self.show_ownership:
+                            self.panel_message = "领地热图已开启"
+                        else:
+                            self.panel_message = "领地热图已关闭"
                     elif self.state == S_REPLAY:
                         if event.key == pygame.K_LEFT:
                             self.replay_previous()
@@ -1571,6 +1619,11 @@ class HexGame:
             win_started_at=None if replaying else self.win_at,
             ripples=() if replaying else tuple(self.ripples),
             target_cell=self.preview_coord_cell() if can_hover else None,
+            ownership=(
+                self.last_ownership
+                if (self.show_ownership and not replaying)
+                else None
+            ),
         )
         if self.state != S_START:
             moves = (
@@ -1655,7 +1708,11 @@ class HexGame:
             inner = self._unwrap_ai()
             prior_tag = getattr(inner, "_active_prior_backend", None)
         threads_tag = exp_meta.get("threads_used")
-        if prior_tag == "v6-onnx":
+        nps_tag = exp_meta.get("nps")
+        if isinstance(prior_tag, str) and prior_tag.startswith("rtx5060-"):
+            nps_txt = f" · {int(nps_tag)/1000:.1f}k/s" if nps_tag else ""
+            model_line = f"RTX5060 GPU-PUCT{nps_txt} · H-Search"
+        elif prior_tag == "v6-onnx":
             model_line = f"HexNetV6 ONNX · {threads_tag or 12}t Shared-Tree"
         else:
             model_line = f"mem {mode} · model {model_hash}"

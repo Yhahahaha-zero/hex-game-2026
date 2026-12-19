@@ -124,6 +124,7 @@ class BoardRenderer:
         )
         self._hl_layer = pygame.Surface((BOARD_W, WINDOW_H), pygame.SRCALPHA)
         self._fx_layer = pygame.Surface((BOARD_W, WINDOW_H), pygame.SRCALPHA)
+        self._own_layer = pygame.Surface((BOARD_W, WINDOW_H), pygame.SRCALPHA)
 
     @staticmethod
     def _make_piece(base, light, dark, mark=None):
@@ -306,10 +307,12 @@ class BoardRenderer:
 
     def draw(self, screen, board, hover=None, preview_color=None, win_path=None,
              last_move=None, can_hover=False, now_ms=None, last_move_at=None,
-             win_started_at=None, ripples=(), target_cell=None):
+             win_started_at=None, ripples=(), target_cell=None, ownership=None):
         """绘制完整棋盘；所有游戏状态均由调用方提供。"""
         now = pygame.time.get_ticks() if now_ms is None else int(now_ms)
         screen.blit(self.static_surface, (0, 0))
+        if ownership is not None:
+            self.draw_ownership_overlay(screen, board, ownership)
         show_hover = bool(
             can_hover and hover and board.in_range(*hover) and board.is_empty(*hover)
         )
@@ -328,6 +331,38 @@ class BoardRenderer:
             self.draw_target_overlay(screen, board, target_cell, preview_color)
         elif show_hover:
             self.draw_hover_coord(screen, hover, preview_color)
+
+    def draw_ownership_overlay(self, screen, board, ownership):
+        """绘制神经网络领地归属热图：红色系表示红方归属概率高，蓝色系表示蓝方归属概率高。"""
+        if ownership is None or len(ownership) < ROWS:
+            return
+        layer = self._own_layer
+        layer.fill((0, 0, 0, 0))
+        red_rgb = self.CC[RED]
+        blue_rgb = self.CC[BLUE]
+        for r in range(ROWS):
+            row = ownership[r]
+            if len(row) < COLS:
+                continue
+            for q in range(COLS):
+                p_red = max(0.0, min(1.0, float(row[q])))
+                delta = p_red - 0.5
+                mag = abs(delta)
+                if mag < 0.06:
+                    continue
+                strength = min(1.0, mag * 2.0)
+                occupied = board.grid[r][q] != EMPTY
+                alpha = int((56 if occupied else 124) * strength)
+                if alpha <= 0:
+                    continue
+                rgb = red_rgb if delta > 0.0 else blue_rgb
+                cx, cy = cell_center(q, r)
+                pygame.draw.polygon(
+                    layer,
+                    (*rgb, alpha),
+                    hex_corners(cx, cy, SIZE - 3),
+                )
+        screen.blit(layer, (0, 0))
 
     def draw_pieces(self, screen, board, last_move=None, now_ms=0, last_move_at=None):
         animation = None

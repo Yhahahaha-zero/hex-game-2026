@@ -8,9 +8,14 @@ if not exist "hex_game.py" (
     exit /b 1
 )
 
-rem Support --pro flag for no-clock tournament mode (2000ms Shared-Tree 12t + HexNetV6 ONNX)
+rem Support --gpu (RTX 5060 BF16 GPU-PUCT) and --pro (2000ms CPU Shared-Tree)
 set "CHECK_ONLY="
-if /i "%~1"=="--pro" (
+set "USE_GPU="
+if /i "%~1"=="--gpu" (
+    set "USE_GPU=1"
+    set "HEX_COMPETITION_PROFILE=%CD%\competition_profile.gpu_worldclass.json"
+    echo [INFO] World-Class GPU mode: RTX 5060 BF16 DAG-PUCT + 3-way H-Search [3000ms adaptive]
+) else if /i "%~1"=="--pro" (
     set "HEX_COMPETITION_PROFILE=%CD%\competition_profile.unlimited_pro.json"
     echo [INFO] Pro mode enabled: competition_profile.unlimited_pro.json [2000ms / 12t Shared-Tree]
 ) else if /i "%~1"=="--check" (
@@ -19,11 +24,23 @@ if /i "%~1"=="--pro" (
 if /i "%~2"=="--check" set "CHECK_ONLY=1"
 
 rem Find the strongest usable Python interpreter:
+rem 0) When --gpu is requested (or isolated CUDA venv exists with pygame+cuda), prefer ..\artifacts\venv_cuda.
 rem 1) Prefer an interpreter with pygame + onnxruntime (enables HexNetV6 ONNX + C11 Shared-Tree).
 rem 2) Next prefer pygame + torch (enables HexNetV5 fallback + C11).
 rem 3) Otherwise fall back to .venv or system Python with pygame/pip (pure C11 MCTS).
 set "PYTHON_EXE="
 set "PYTHON_ARGS="
+if defined USE_GPU (
+    if exist "..\artifacts\venv_cuda\Scripts\python.exe" (
+        "%CD%\..\artifacts\venv_cuda\Scripts\python.exe" -c "import pygame, torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+        if not errorlevel 1 (
+            set "PYTHON_EXE=%CD%\..\artifacts\venv_cuda\Scripts\python.exe"
+            set "PYTHON_ARGS="
+            goto :python_found
+        )
+    )
+    echo [WARN] RTX 5060 CUDA venv unavailable; falling back to CPU Shared-Tree + HexNetV6 ONNX...
+)
 if exist ".venv\Scripts\python.exe" (
     "%CD%\.venv\Scripts\python.exe" -c "import pygame, onnxruntime" >nul 2>nul
     if not errorlevel 1 (
@@ -143,6 +160,7 @@ if defined CHECK_ONLY (
         exit /b 1
     )
     "%PYTHON_EXE%" %PYTHON_ARGS% -B -c "import onnxruntime as ort; print('[OK] onnxruntime', ort.__version__)" 2>nul
+    "%PYTHON_EXE%" %PYTHON_ARGS% -B -c "import torch; from ai.gpu_puct_ai import DEFAULT_V7_PT, DEFAULT_V6_PT, is_gpu_puct_available; ok=is_gpu_puct_available(); m=DEFAULT_V7_PT.name if DEFAULT_V7_PT.is_file() else DEFAULT_V6_PT.name; print('[OK] RTX GPU-PUCT:', torch.cuda.get_device_name(0), 'model=' + m) if ok else None" 2>nul
     "%PYTHON_EXE%" %PYTHON_ARGS% -B -c "from ai.competition_config import load_competition_settings; s=load_competition_settings(); print('[OK] competition profile', s.profile_name, s.ai_engine, s.search_time_limit_ms, s.hard_move_limit_ms)"
     if errorlevel 1 (
         echo [ERROR] competition profile is invalid.

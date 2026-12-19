@@ -65,6 +65,9 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
         if move and len(move) == 2:
             q, r = move[0], move[1]
             cell = cell_name(q, r)
+        val = item.get("value")
+        if val is None:
+            val = item.get("score", 0)
         search_rows.append({
             "rank": index,
             "cell": cell,
@@ -72,7 +75,7 @@ def export_report_bundle(engine, mode, player_labels, timer=None, screen=None,
             "r": r,
             "visits": item.get("visits", 0),
             "prior": item.get("prior", 0),
-            "value": item.get("value", 0),
+            "value": val if val is not None else 0,
         })
     stats_path = None
     if search_rows:
