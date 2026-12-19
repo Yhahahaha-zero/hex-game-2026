@@ -96,7 +96,7 @@ def build_engine(engine_name="hybrid", time_limit=0.20, seed=None,
                  use_neural_prior=True, threads=0, candidate_limit=52,
                  use_hsearch=True, use_inferior=True, prior_backend="auto",
                  vc_time_ms=10.0, use_shared_tree=True, model_path=None,
-                 adaptive_time=False, max_time_limit=8.0):
+                 adaptive_time=False, max_time_limit=8.0, use_opening_book=True):
     name = str(engine_name).strip().lower()
     if name == "basic":
         return BasicAI()
@@ -108,10 +108,10 @@ def build_engine(engine_name="hybrid", time_limit=0.20, seed=None,
             time_limit=time_limit,
             seed=seed,
             model_path=model_path,
-            config=PuctSearchConfig(batch_size=48, root_vc_ms=float(vc_time_ms)),
+            config=PuctSearchConfig(batch_size=64, root_vc_ms=float(vc_time_ms)),
             adaptive_time=bool(adaptive_time),
             max_time_limit=float(max_time_limit),
-            use_opening_book=True,
+            use_opening_book=bool(use_opening_book),
         )
     if name == "neural":
         from ai.neural_ai import NeuralMCTSAI
@@ -147,7 +147,7 @@ class HexGTPSession:
                  candidate_limit=52, use_hsearch=True, use_inferior=True,
                  prior_backend="auto", vc_time_ms=10.0, use_shared_tree=True,
                  model_path=None, allow_swap=False, adaptive_time=False,
-                 max_time_limit=8.0):
+                 max_time_limit=8.0, use_opening_book=True):
         self.board = HexBoard()
         self.engine_name = engine_name
         self.default_time_limit = float(time_limit)
@@ -167,6 +167,7 @@ class HexGTPSession:
             model_path=model_path,
             adaptive_time=adaptive_time,
             max_time_limit=max_time_limit,
+            use_opening_book=use_opening_book,
         )
         self.swapped = False
         self.main_time = 0.0
@@ -374,6 +375,7 @@ def main(argv=None):
     parser.add_argument("--model", default=None, help="Optional checkpoint path for --engine gpu")
     parser.add_argument("--allow-swap", action="store_true", help="Enable Pie rule swap-pieces on ply 1 for BLUE")
     parser.add_argument("--adaptive", action="store_true", help="Enable adaptive time extension for --engine gpu")
+    parser.add_argument("--no-book", action="store_true", help="Disable opening book for pure search matches")
     args = parser.parse_args(argv)
 
     is_gpu = args.engine == "gpu"
@@ -399,6 +401,7 @@ def main(argv=None):
         allow_swap=args.allow_swap,
         adaptive_time=adaptive_time,
         max_time_limit=8.0,
+        use_opening_book=not args.no_book,
     )
     try:
         for raw in sys.stdin:

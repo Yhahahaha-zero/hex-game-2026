@@ -67,7 +67,7 @@ class PuctSearchConfig:
     root_vc_ms: float = 20.0
     internal_vc_ms: float = 1.5
     n_planes: int = 12
-    batch_size: int = 48
+    batch_size: int = 64
     max_nodes: int = 700000
     max_edges: int = 24000000
 
@@ -164,6 +164,26 @@ def load_puct_lib():
                 ]
                 ld.hex_puct_apply_batch.restype = ctypes.c_int
 
+                ld.hex_puct_collect_batch_slot.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_float),
+                ]
+                ld.hex_puct_collect_batch_slot.restype = ctypes.c_int
+
+                ld.hex_puct_apply_batch_slot.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_float),
+                ]
+                ld.hex_puct_apply_batch_slot.restype = ctypes.c_int
+
+                ld.hex_puct_abort_pending.argtypes = [ctypes.c_void_p]
+                ld.hex_puct_abort_pending.restype = None
+
                 ld.hex_puct_get_result.argtypes = [
                     ctypes.c_void_p,
                     ctypes.POINTER(ctypes.c_uint32),
@@ -199,8 +219,117 @@ _MODEL_LOCK = threading.Lock()
 _MODEL_CACHE = {}
 
 
+class _CUDAGraphBucket:
+    """Static-shape CUDA Graph bucket (H2D FP32 -> BF16 NHWC forward_search -> FP32 outputs)."""
+
+    def __init__(self, model, batch_size, in_planes, device, eval_dtype, use_nhwc, stream):
+        import torch
+
+        self.batch_size = int(batch_size)
+        self.static_in = torch.zeros(
+            (self.batch_size, in_planes, ROWS, COLS), dtype=torch.float32, device=device
+        )
+        forward_fn = getattr(model, "forward_search", None) or model
+
+        def _run_step():
+            x = self.static_in.to(dtype=eval_dtype)
+            if use_nhwc:
+                x = x.to(memory_format=torch.channels_last)
+            out = forward_fn(x)
+            return out[0].float().contiguous(), out[1].float().contiguous()
+
+        # Warm up cuDNN / allocator strictly on this non-default capture stream
+        with torch.cuda.stream(stream), torch.inference_mode():
+            for _ in range(3):
+                _run_step()
+        stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream), torch.inference_mode():
+            self.static_pol, self.static_val = _run_step()
+        stream.synchronize()
+        self.graph = graph
+
+
+class CUDAGraphRunner:
+    """Thread-safe CUDA Graph bucket cache & FIFO async stream dispatcher."""
+
+    def __init__(self, model, in_planes, device, eval_dtype, use_nhwc, initial_buckets=(1, 16, 32, 48, 64)):
+        import torch
+
+        self.model = model
+        self.in_planes = int(in_planes)
+        self.device = device
+        self.eval_dtype = eval_dtype
+        self.use_nhwc = bool(use_nhwc)
+        self.lock = threading.Lock()
+        self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        self.buckets = {}
+        self.enabled = False
+
+        if device.type == "cuda":
+            try:
+                for bsz in initial_buckets:
+                    self.buckets[int(bsz)] = _CUDAGraphBucket(
+                        model, bsz, self.in_planes, device, eval_dtype, use_nhwc, self.stream
+                    )
+                self.enabled = True
+            except Exception:
+                self.buckets.clear()
+                self.enabled = False
+
+    def ensure_bucket(self, bsz):
+        bsz = int(bsz)
+        if not self.enabled:
+            return None
+        b = self.buckets.get(bsz)
+        if b is not None:
+            return b
+        with self.lock:
+            b = self.buckets.get(bsz)
+            if b is not None:
+                return b
+            try:
+                b = _CUDAGraphBucket(
+                    self.model, bsz, self.in_planes, self.device, self.eval_dtype, self.use_nhwc, self.stream
+                )
+                self.buckets[bsz] = b
+                return b
+            except Exception:
+                return None
+
+    def launch_async(self, host_in_tensor, count, pad_n, host_pol_tensor, host_val_tensor, done_event):
+        """Enqueue H2D -> CUDA Graph replay -> D2H onto FIFO stream and record done_event."""
+        import torch
+
+        bucket = self.ensure_bucket(pad_n) if self.enabled else None
+        with self.lock:
+            with torch.cuda.stream(self.stream), torch.inference_mode():
+                if bucket is not None:
+                    bucket.static_in[:count].copy_(host_in_tensor[:count], non_blocking=True)
+                    bucket.graph.replay()
+                    host_pol_tensor[:count].copy_(bucket.static_pol[:count], non_blocking=True)
+                    host_val_tensor[:count].copy_(bucket.static_val[:count], non_blocking=True)
+                else:
+                    forward_fn = getattr(self.model, "forward_search", None) or self.model
+                    x = host_in_tensor[:pad_n].to(
+                        device=self.device, dtype=self.eval_dtype, non_blocking=True
+                    )
+                    if self.use_nhwc:
+                        x = x.to(memory_format=torch.channels_last)
+                    out = forward_fn(x)
+                    host_pol_tensor[:count].copy_(out[0][:count].float(), non_blocking=True)
+                    host_val_tensor[:count].copy_(out[1][:count].float(), non_blocking=True)
+                done_event.record(self.stream)
+
+
+def _model_cache_key(path):
+    st = path.stat()
+    return (path, int(st.st_mtime_ns), int(st.st_size))
+
+
 def load_gpu_evaluator(model_path=None):
-    """Load HexNetV7 or HexNetV6 checkpoint onto RTX 5060 BF16 (cached per path)."""
+    """Load HexNetV7 or HexNetV6 checkpoint onto RTX 5060 BF16 with fused BN + CUDA Graph."""
     import torch
 
     if model_path is None:
@@ -208,14 +337,19 @@ def load_gpu_evaluator(model_path=None):
     else:
         path = Path(model_path)
     path = path.resolve()
-    if path in _MODEL_CACHE:
-        return _MODEL_CACHE[path]
+    if not path.is_file():
+        raise FileNotFoundError(f"GPU PUCT model checkpoint not found: {path}")
+    cache_key = _model_cache_key(path)
+    if cache_key in _MODEL_CACHE:
+        return _MODEL_CACHE[cache_key]
 
     with _MODEL_LOCK:
-        if path in _MODEL_CACHE:
-            return _MODEL_CACHE[path]
-        if not path.is_file():
-            raise FileNotFoundError(f"GPU PUCT model checkpoint not found: {path}")
+        cache_key = _model_cache_key(path)
+        if cache_key in _MODEL_CACHE:
+            return _MODEL_CACHE[cache_key]
+        # Evict any superseded cached versions of the same checkpoint path
+        for stale_key in [k for k in _MODEL_CACHE if isinstance(k, tuple) and k[0] == path]:
+            _MODEL_CACHE.pop(stale_key, None)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
@@ -235,11 +369,16 @@ def load_gpu_evaluator(model_path=None):
         sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
         net.load_state_dict(sd)
         net.eval()
-        # Fuse 6-neighbor hex masks once in-place (zero runtime weight*mask allocation!)
-        for mod in net.modules():
-            fuser = getattr(mod, "fuse_hex_mask_for_eval", None)
-            if callable(fuser):
-                fuser()
+        # Eval-only fusion: 6-neighbor hex masks + post-conv/linear BatchNorms
+        fuser_all = getattr(net, "fuse_eval_layers", None)
+        if callable(fuser_all):
+            fuser_all()
+        else:
+            for mod in net.modules():
+                fuser = getattr(mod, "fuse_hex_mask_for_eval", None)
+                if callable(fuser):
+                    fuser()
+
         use_nhwc = device.type == "cuda"
         if device.type == "cuda":
             torch.backends.cudnn.benchmark = True
@@ -251,16 +390,19 @@ def load_gpu_evaluator(model_path=None):
         else:
             net.to(device)
 
-        # Warmup ONLY the fixed static shapes used at runtime (1 for root ownership + bs buckets)
         eval_dtype = torch.bfloat16 if (device.type == "cuda" and use_bf16) else torch.float32
+        # Warm up full forward(bs=1) for root ownership heatmap + capture CUDA Graphs for search buckets
         with torch.inference_mode():
-            for bs in (1, 16, 32, 48, 64):
-                dummy = torch.zeros((bs, in_planes, ROWS, COLS), dtype=eval_dtype, device=device)
-                if use_nhwc:
-                    dummy = dummy.to(memory_format=torch.channels_last)
-                net(dummy)
+            dummy1 = torch.zeros((1, in_planes, ROWS, COLS), dtype=eval_dtype, device=device)
+            if use_nhwc:
+                dummy1 = dummy1.to(memory_format=torch.channels_last)
+            net(dummy1)
             if device.type == "cuda":
                 torch.cuda.synchronize()
+
+        graph_runner = CUDAGraphRunner(
+            net, in_planes, device, eval_dtype, use_nhwc, initial_buckets=(1, 16, 32, 48, 64)
+        )
 
         bundle = {
             "model": net,
@@ -271,8 +413,10 @@ def load_gpu_evaluator(model_path=None):
             "in_planes": in_planes,
             "model_name": model_name,
             "path": str(path),
+            "cache_key": cache_key,
+            "graph_runner": graph_runner,
         }
-        _MODEL_CACHE[path] = bundle
+        _MODEL_CACHE[cache_key] = bundle
         return bundle
 
 
@@ -319,19 +463,33 @@ class GPUPuctAI:
                     ctypes.c_int32(self.config.max_nodes),
                     ctypes.c_int32(self.config.max_edges),
                 )
-                # Reusable zero-churn pinned host buffer for async PCIe DMA to RTX 5060
+                # Dual-slot pinned host buffers + CUDA events for double-buffered async CPU/GPU pipeline
                 bs = self.config.batch_size
                 import torch as _torch
-                if self._bundle["device"].type == "cuda":
-                    self._planes_tensor = _torch.zeros(
-                        (bs, in_planes, ROWS, COLS), dtype=_torch.float32, pin_memory=True
-                    )
-                    self._planes_buf = self._planes_tensor.numpy()
-                else:
-                    self._planes_tensor = _torch.zeros((bs, in_planes, ROWS, COLS), dtype=_torch.float32)
-                    self._planes_buf = self._planes_tensor.numpy()
-                self._logits_buf = np.zeros((bs, TOTAL), dtype=np.float32)
-                self._values_buf = np.zeros((bs,), dtype=np.float32)
+                is_cuda = self._bundle["device"].type == "cuda"
+                self._planes_tensors = []
+                self._planes_bufs = []
+                self._logits_tensors = []
+                self._logits_bufs = []
+                self._values_tensors = []
+                self._values_bufs = []
+                self._done_events = []
+                for _ in range(2):
+                    pt = _torch.zeros((bs, in_planes, ROWS, COLS), dtype=_torch.float32, pin_memory=is_cuda)
+                    lt = _torch.zeros((bs, TOTAL), dtype=_torch.float32, pin_memory=is_cuda)
+                    vt = _torch.zeros((bs,), dtype=_torch.float32, pin_memory=is_cuda)
+                    self._planes_tensors.append(pt)
+                    self._planes_bufs.append(pt.numpy())
+                    self._logits_tensors.append(lt)
+                    self._logits_bufs.append(lt.numpy())
+                    self._values_tensors.append(vt)
+                    self._values_bufs.append(vt.numpy())
+                    self._done_events.append(_torch.cuda.Event() if is_cuda else None)
+                # Compatibility aliases pointing to slot 0
+                self._planes_tensor = self._planes_tensors[0]
+                self._planes_buf = self._planes_bufs[0]
+                self._logits_buf = self._logits_bufs[0]
+                self._values_buf = self._values_bufs[0]
                 self.name = f"GPU-PUCT·{self._bundle['model_name']}"
             except Exception:
                 self._handle = None
@@ -390,36 +548,53 @@ class GPUPuctAI:
         if self._fallback_ai is not None:
             self._fallback_ai.reset_tree()
 
-    def _eval_batch_gpu(self, count):
-        import torch
-
-        b = self._bundle
-        # Pad partial batches up to fixed warmed-up bucket (1/16/32/48/64) to avoid cuDNN benchmark stalls!
+    def _pick_pad_bucket(self, count):
         bs_cap = self.config.batch_size
         if count <= 1:
-            pad_n = 1
-        elif count <= 16 and bs_cap >= 16:
-            pad_n = 16
-        elif count <= 32 and bs_cap >= 32:
-            pad_n = 32
-        else:
-            pad_n = bs_cap
-        x = self._planes_tensor[:pad_n].to(
-            device=b["device"], dtype=b["eval_dtype"], non_blocking=True
-        )
-        if b["use_nhwc"]:
-            x = x.to(memory_format=torch.channels_last)
-        with torch.inference_mode():
-            out = b["model"](x)
-            pol = out[0][:count].float().cpu().numpy()
-            val = out[1][:count].float().cpu().numpy()
-        self._logits_buf[:count] = pol
-        self._values_buf[:count] = val
+            return 1
+        if count <= 16 and bs_cap >= 16:
+            return 16
+        if count <= 32 and bs_cap >= 32:
+            return 32
+        if count <= 48 and bs_cap >= 48:
+            return 48
+        return bs_cap
 
-    def _eval_root_ownership(self, board, player):
-        """Optional single root forward pass for UI ownership heatmap."""
+    def _launch_slot_gpu(self, slot, count):
+        b = self._bundle
+        pad_n = self._pick_pad_bucket(count)
+        runner = b.get("graph_runner")
+        if b["device"].type == "cuda" and runner is not None:
+            runner.launch_async(
+                self._planes_tensors[slot],
+                count,
+                pad_n,
+                self._logits_tensors[slot],
+                self._values_tensors[slot],
+                self._done_events[slot],
+            )
+            return
+        # Pure CPU fallback path
+        import torch
+        forward_fn = getattr(b["model"], "forward_search", None) or b["model"]
+        with torch.inference_mode():
+            out = forward_fn(self._planes_tensors[slot][:pad_n])
+            self._logits_bufs[slot][:count] = out[0][:count].float().numpy()
+            self._values_bufs[slot][:count] = out[1][:count].float().numpy()
+
+    def _wait_slot_gpu(self, slot):
+        ev = self._done_events[slot]
+        if ev is not None:
+            ev.synchronize()
+
+    def _eval_batch_gpu(self, count, slot=0):
+        self._launch_slot_gpu(slot, count)
+        self._wait_slot_gpu(slot)
+
+    def _eval_root_snapshot(self, board, player):
+        """Stream-safe single root forward pass returning (ownership_2d, root_win_rate_01)."""
         if self._bundle is None:
-            return None
+            return None, None
         import torch
 
         b = self._bundle
@@ -438,16 +613,40 @@ class GPUPuctAI:
             1, b["in_planes"],
             buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        x = torch.from_numpy(buf).to(device=b["device"], dtype=b["eval_dtype"])
-        if b["use_nhwc"]:
-            x = x.to(memory_format=torch.channels_last)
-        with torch.inference_mode():
-            out = b["model"](x)
-            own_canon = torch.sigmoid(out[2][0].float()).cpu().numpy().reshape(ROWS, COLS)
+        runner = b.get("graph_runner")
+        if b["device"].type == "cuda" and runner is not None and runner.stream is not None:
+            with runner.lock:
+                with torch.cuda.stream(runner.stream), torch.inference_mode():
+                    x = torch.from_numpy(buf).to(
+                        device=b["device"], dtype=b["eval_dtype"], non_blocking=True
+                    )
+                    if b["use_nhwc"]:
+                        x = x.to(memory_format=torch.channels_last)
+                    out = b["model"](x)
+                    own_t = torch.sigmoid(out[2][0].float()).cpu()
+                    val_t = out[1][0].float().cpu()
+                runner.stream.synchronize()
+            own_canon = own_t.numpy().reshape(ROWS, COLS)
+            val_raw = float(val_t.item())
+        else:
+            x = torch.from_numpy(buf).to(device=b["device"], dtype=b["eval_dtype"])
+            if b["use_nhwc"]:
+                x = x.to(memory_format=torch.channels_last)
+            with torch.inference_mode():
+                out = b["model"](x)
+                own_canon = torch.sigmoid(out[2][0].float()).cpu().numpy().reshape(ROWS, COLS)
+                val_raw = float(out[1][0].float().item())
+
+        win_rate = round(max(0.0, min(1.0, 0.5 * (1.0 + val_raw))), 4)
         if player == RED:
-            return own_canon  # probability of RED ownership [r, q]
+            return own_canon, win_rate  # probability of RED ownership [r, q]
         # BLUE canonical: plane value is BLUE probability at [q, r] -> RED prob at [r, q] is 1 - own_canon.T
-        return 1.0 - own_canon.T
+        return 1.0 - own_canon.T, win_rate
+
+    def _eval_root_ownership(self, board, player):
+        """Optional single root forward pass for UI ownership heatmap."""
+        own, _ = self._eval_root_snapshot(board, player)
+        return own
 
     def _run_puct_loop(self, board, player, budget_sec, *, cancel_event=None,
                        move_now_event=None, stop_on_proven=True, max_evals=0,
@@ -491,52 +690,38 @@ class GPUPuctAI:
                 evals_done = 0
                 batches = 0
                 next_progress_at = started + 0.16
-                while True:
-                    now = time.perf_counter()
+                use_pipeline = self._bundle["device"].type == "cuda"
+
+                def _should_stop_now(now_t):
+                    nonlocal deadline
                     if cancel_event is not None and cancel_event.is_set():
-                        break
+                        return True
                     if move_now_event is not None and move_now_event.is_set() and evals_done > 0:
-                        break
+                        return True
                     if max_evals > 0 and evals_done >= max_evals:
-                        break
-                    if now >= deadline:
-                        if allow_adaptive and now < hard_deadline and batches >= 8:
-                            # Extend up to hard_deadline if top 2 moves are tightly contested
+                        return True
+                    if now_t >= deadline:
+                        if allow_adaptive and now_t < hard_deadline and batches >= 8:
                             self._lib.hex_puct_get_result(
                                 self._handle, out_visits, out_wins, out_proven,
                                 out_pv, out_meta, ctypes.byref(out_root_q),
                             )
                             if stop_on_proven and int(out_meta[3]) == player:
-                                break
+                                return True
                             v_arr = [int(out_visits[i]) for i in range(TOTAL) if out_visits[i] > 0]
                             v_arr.sort(reverse=True)
                             if len(v_arr) >= 2 and v_arr[0] > 0 and (v_arr[1] / v_arr[0]) > 0.65:
-                                deadline = min(hard_deadline, now + 0.50)
-                            else:
-                                break
-                        else:
-                            break
+                                deadline = min(hard_deadline, now_t + 0.50)
+                                return False
+                        return True
+                    return False
 
-                    got = self._lib.hex_puct_collect_batch(
-                        self._handle,
-                        ctypes.c_int32(bs),
-                        self._planes_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    )
-                    if got <= 0:
-                        break
-                    self._eval_batch_gpu(got)
-                    self._lib.hex_puct_apply_batch(
-                        self._handle,
-                        ctypes.c_int32(got),
-                        self._logits_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                        self._values_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    )
-                    evals_done += got
-                    batches += 1
+                def _after_apply(now_t):
+                    nonlocal next_progress_at
                     if is_ponder:
                         self.last_ponder_iterations = evals_done
-                    elif self._progress_callback is not None and now >= next_progress_at:
-                        next_progress_at = now + 0.18
+                    elif self._progress_callback is not None and now_t >= next_progress_at:
+                        next_progress_at = now_t + 0.18
                         self._lib.hex_puct_get_result(
                             self._handle, out_visits, out_wins, out_proven,
                             out_pv, out_meta, ctypes.byref(out_root_q),
@@ -549,7 +734,7 @@ class GPUPuctAI:
                                 cands.append((v, float(out_wins[idx]) / v, (q_c, r_c)))
                         cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
                         tot_v = int(out_meta[0])
-                        elapsed_s = max(1e-3, now - started)
+                        elapsed_s = max(1e-3, now_t - started)
                         est_tot = max(tot_v, int(evals_done / elapsed_s * max(0.05, deadline - started)))
                         try:
                             self._progress_callback({
@@ -566,19 +751,98 @@ class GPUPuctAI:
                         except Exception:
                             pass
 
-                    # Early-stop check for no-clock mode on huge dominant lead or proven win
                     if stop_on_proven and (batches & 15) == 0 and allow_adaptive and evals_done >= 12000:
                         self._lib.hex_puct_get_result(
                             self._handle, out_visits, out_wins, out_proven,
                             out_pv, out_meta, ctypes.byref(out_root_q),
                         )
                         if int(out_meta[3]) == player:
-                            break
+                            return True
                         v_arr = [int(out_visits[i]) for i in range(TOTAL) if out_visits[i] > 0]
                         v_arr.sort(reverse=True)
                         tot_v = sum(v_arr)
                         if tot_v >= 20000 and v_arr and (v_arr[0] / tot_v) >= 0.92:
-                            break
+                            return True
+                    return False
+
+                try:
+                    if not use_pipeline:
+                        while not _should_stop_now(time.perf_counter()):
+                            got = self._lib.hex_puct_collect_batch_slot(
+                                self._handle, 0, ctypes.c_int32(bs),
+                                self._planes_bufs[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            )
+                            if got <= 0:
+                                break
+                            self._eval_batch_gpu(got, slot=0)
+                            self._lib.hex_puct_apply_batch_slot(
+                                self._handle, 0, ctypes.c_int32(got),
+                                self._logits_bufs[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                self._values_bufs[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            )
+                            evals_done += got
+                            batches += 1
+                            if _after_apply(time.perf_counter()):
+                                break
+                    else:
+                        # Double-buffered async CPU/GPU pipeline:
+                        # GPU executes CUDA Graph on slot `cur` while CPU collects & 16-plane encodes `1 - cur`!
+                        cur_slot = 0
+                        cur_got = 0
+                        stop_req = _should_stop_now(time.perf_counter())
+                        if not stop_req:
+                            cur_got = self._lib.hex_puct_collect_batch_slot(
+                                self._handle, cur_slot, ctypes.c_int32(bs),
+                                self._planes_bufs[cur_slot].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            )
+                            if cur_got > 0:
+                                self._launch_slot_gpu(cur_slot, cur_got)
+
+                        while cur_got > 0:
+                            nxt_slot = 1 - cur_slot
+                            nxt_got = 0
+                            now = time.perf_counter()
+                            # Prefetch next slot on CPU ONLY if we expect to continue and root is already expanded
+                            if (not stop_req and not _should_stop_now(now)
+                                    and (max_evals <= 0 or (evals_done + cur_got) < max_evals)):
+                                want_nxt = bs if max_evals <= 0 else min(bs, max_evals - evals_done - cur_got)
+                                nxt_got = self._lib.hex_puct_collect_batch_slot(
+                                    self._handle, nxt_slot, ctypes.c_int32(want_nxt),
+                                    self._planes_bufs[nxt_slot].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                )
+
+                            # Wait for cur_slot GPU DMA completion, then launch nxt_slot IMMEDIATELY (zero GPU gap!)
+                            self._wait_slot_gpu(cur_slot)
+                            if nxt_got > 0:
+                                self._launch_slot_gpu(nxt_slot, nxt_got)
+
+                            # Apply cur_slot on CPU while GPU runs nxt_slot!
+                            self._lib.hex_puct_apply_batch_slot(
+                                self._handle, cur_slot, ctypes.c_int32(cur_got),
+                                self._logits_bufs[cur_slot].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                self._values_bufs[cur_slot].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            )
+                            evals_done += cur_got
+                            batches += 1
+                            if _after_apply(time.perf_counter()):
+                                stop_req = True
+
+                            if nxt_got > 0:
+                                cur_slot = nxt_slot
+                                cur_got = nxt_got
+                            else:
+                                if stop_req or _should_stop_now(time.perf_counter()):
+                                    break
+                                # Re-seed pipeline (e.g. right after batch 0 expanded root!)
+                                cur_slot = 0
+                                cur_got = self._lib.hex_puct_collect_batch_slot(
+                                    self._handle, 0, ctypes.c_int32(bs),
+                                    self._planes_bufs[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                )
+                                if cur_got > 0:
+                                    self._launch_slot_gpu(0, cur_got)
+                finally:
+                    self._lib.hex_puct_abort_pending(self._handle)
 
             self._lib.hex_puct_get_result(
                 self._handle, out_visits, out_wins, out_proven,
@@ -712,10 +976,26 @@ class GPUPuctAI:
         if not legal:
             raise ValueError("没有合法落子")
 
+        def _refresh_snapshot():
+            try:
+                own, wr = self._eval_root_snapshot(board, player)
+                self.last_ownership = own
+                return wr
+            except Exception:
+                return None
+
         if not board.history and board.is_empty(5, 5):
             move = (5, 5)
             self.reset_tree()
-            self._publish(move, "中心开局", started, metadata={"engine": "gpu-puct", "root_win_rate": 0.58})
+            wr = _refresh_snapshot()
+            self._publish(
+                move, "中心开局", started,
+                metadata={
+                    "engine": "gpu-puct",
+                    "prior_backend": f"rtx5060-{self._bundle['model_name'].lower()}",
+                    "root_win_rate": 0.58 if wr is None else wr,
+                },
+            )
             return move, "中心开局"
 
         if self.use_opening_book and len(board.history) <= 4:
@@ -723,7 +1003,14 @@ class GPUPuctAI:
                 from ai.opening_book import lookup_opening_move
                 bm = lookup_opening_move(board, player)
                 if bm is not None and board.is_empty(*bm):
-                    self._publish(bm, "开局库精选", started, metadata={"engine": "gpu-puct-book"})
+                    wr = _refresh_snapshot()
+                    meta_book = {
+                        "engine": "gpu-puct-book",
+                        "prior_backend": f"rtx5060-{self._bundle['model_name'].lower()}",
+                    }
+                    if wr is not None:
+                        meta_book["root_win_rate"] = wr
+                    self._publish(bm, "开局库精选", started, metadata=meta_book)
                     return bm, "开局库精选"
             except Exception:
                 pass
@@ -731,18 +1018,27 @@ class GPUPuctAI:
         wins = winning_moves(board, player)
         if wins:
             move = sorted(wins)[0]
+            _refresh_snapshot()
             self._publish(move, "直接获胜", started, metadata={"engine": "gpu-puct", "proven_win": True, "root_win_rate": 1.0})
             return move, "直接获胜"
 
         threats = opponent_threats(board, player)
         if len(threats) == 1:
             move = threats[0]
-            self._publish(move, "紧急防守", started, metadata={"engine": "gpu-puct"})
+            wr = _refresh_snapshot()
+            meta_t = {"engine": "gpu-puct"}
+            if wr is not None:
+                meta_t["root_win_rate"] = wr
+            self._publish(move, "紧急防守", started, metadata=meta_t)
             return move, "紧急防守"
         if len(threats) >= 2:
             move = block_multiple_threats(board, player)
             if move is not None:
-                self._publish(move, "多威胁最佳防守", started, metadata={"engine": "gpu-puct"})
+                wr = _refresh_snapshot()
+                meta_t = {"engine": "gpu-puct"}
+                if wr is not None:
+                    meta_t["root_win_rate"] = wr
+                self._publish(move, "多威胁最佳防守", started, metadata=meta_t)
                 return move, "多威胁最佳防守"
 
         move, stats, meta = self._run_puct_loop(

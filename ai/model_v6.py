@@ -66,7 +66,10 @@ class GPoolResBlock(nn.Module):
             g_mean = h.mean(dim=(2, 3))
             g_max = h.amax(dim=(2, 3))
             g = self.gp_fc(torch.cat([g_mean, g_max], dim=1)).unsqueeze(-1).unsqueeze(-1)
-            h = h + self.gp_bn(g.expand_as(h))
+            if self.training:
+                h = h + self.gp_bn(g.expand_as(h))
+            else:
+                h = h + self.gp_bn(g)
         h = self.conv2(F.relu(self.bn2(h), inplace=True))
         return x + h
 
@@ -121,6 +124,60 @@ class HexNetV6(nn.Module):
         v = F.relu(self.value_fc1(torch.cat([g_mean, g_max], dim=1)), inplace=True)
         value = torch.tanh(self.value_fc2(v)).squeeze(1)
         return policy_logits, value, ownership_logits
+
+    def forward_search(self, x):
+        """Fast inference forward returning only (policy_logits, value) for PUCT leaf eval."""
+        h = F.relu(self.stem_bn(self.stem_conv(x)), inplace=True)
+        h = F.relu(self.trunk_bn(self.trunk(h)), inplace=True)
+
+        policy_logits = self.policy_head(h).flatten(1)
+        g_mean = h.mean(dim=(2, 3))
+        g_max = h.amax(dim=(2, 3))
+        v = F.relu(self.value_fc1(torch.cat([g_mean, g_max], dim=1)), inplace=True)
+        value = torch.tanh(self.value_fc2(v)).squeeze(1)
+        return policy_logits, value
+
+    def fuse_eval_layers(self):
+        """In-place eval-only fusion: HexConv2d masks + post-conv/linear BatchNorms."""
+        self.eval()
+        for mod in self.modules():
+            fuser = getattr(mod, "fuse_hex_mask_for_eval", None)
+            if callable(fuser):
+                fuser()
+        with torch.no_grad():
+            if isinstance(self.stem_bn, nn.BatchNorm2d):
+                _fuse_conv_bn_inplace(self.stem_conv, self.stem_bn)
+                self.stem_bn = nn.Identity()
+            if isinstance(self.policy_head[1], nn.BatchNorm2d):
+                _fuse_conv_bn_inplace(self.policy_head[0], self.policy_head[1])
+                self.policy_head[1] = nn.Identity()
+            if isinstance(self.ownership_head[1], nn.BatchNorm2d):
+                _fuse_conv_bn_inplace(self.ownership_head[0], self.ownership_head[1])
+                self.ownership_head[1] = nn.Identity()
+            for blk in self.trunk:
+                if getattr(blk, "use_gpool", False) and isinstance(blk.gp_bn, nn.BatchNorm2d):
+                    _fuse_linear_bn_inplace(blk.gp_fc, blk.gp_bn)
+                    blk.gp_bn = nn.Identity()
+
+
+def _fuse_conv_bn_inplace(conv, bn):
+    """Fold eval BatchNorm2d into preceding Conv2d/HexConv2d without losing zeroed hex corners."""
+    inv_std = torch.rsqrt(bn.running_var + bn.eps)
+    scale = bn.weight * inv_std
+    conv.weight.mul_(scale.reshape(-1, 1, 1, 1))
+    bias = conv.bias if conv.bias is not None else torch.zeros_like(bn.running_mean)
+    fused_bias = (bias - bn.running_mean) * scale + bn.bias
+    conv.bias = nn.Parameter(fused_bias)
+
+
+def _fuse_linear_bn_inplace(linear, bn):
+    """Fold eval BatchNorm2d (applied to [B, C, 1, 1]) into preceding Linear layer."""
+    inv_std = torch.rsqrt(bn.running_var + bn.eps)
+    scale = bn.weight * inv_std
+    linear.weight.mul_(scale.reshape(-1, 1))
+    bias = linear.bias if linear.bias is not None else torch.zeros_like(bn.running_mean)
+    fused_bias = (bias - bn.running_mean) * scale + bn.bias
+    linear.bias = nn.Parameter(fused_bias)
 
 
 def model_metadata_v6(channels=96, num_blocks=8):

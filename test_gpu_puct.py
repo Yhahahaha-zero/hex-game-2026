@@ -14,7 +14,7 @@ TOTAL = ROWS * COLS
 from ai.encode_v6 import encode_board_v6
 from ai.gpu_puct_ai import GPUPuctAI, PuctSearchConfig, is_gpu_puct_available, load_puct_lib
 from ai.opening_book import lookup_opening_move, should_swap_first_move
-from tools.gtp_arena import _elo_diff, _wilson_ci
+from tools.gtp_arena import _elo_diff, _has_bridge_connection, _wilson_ci
 from tools.gtp_engine import gtp_to_qr, qr_to_gtp
 
 
@@ -274,6 +274,81 @@ class C11EncoderAndPuctCoreTest(unittest.TestCase):
         finally:
             lib.hex_puct_destroy(handle)
 
+    def test_puct_core_dual_slot_simultaneous_and_abort(self):
+        lib = load_puct_lib()
+        if lib is None:
+            self.skipTest("hex_puct_core.dll unavailable")
+        handle = lib.hex_puct_create(ctypes.c_uint64(20261219), 50000, 150000)
+        self.assertTrue(handle)
+        try:
+            b = HexBoard()
+            b.place(5, 5, RED)
+            b.place(6, 3, BLUE)
+            flat = np.asarray(b.grid, dtype=np.uint8).reshape(TOTAL)
+            cfg = PuctSearchConfig(batch_size=32, n_planes=16, use_hsearch_root=False)
+            params = cfg.to_c()
+
+            self.assertEqual(
+                lib.hex_puct_begin_search(
+                    handle,
+                    flat.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.c_uint8(RED),
+                    ctypes.c_int32(3 * COLS + 6),
+                    ctypes.byref(params),
+                ),
+                0,
+            )
+            p0 = np.zeros((32, 16, ROWS, COLS), dtype=np.float32)
+            p1 = np.zeros((32, 16, ROWS, COLS), dtype=np.float32)
+            logits = np.zeros((32, TOTAL), dtype=np.float32)
+            values = np.full((32,), 0.1, dtype=np.float32)
+
+            # Batch 0 expands root; while root is pending in slot 0, slot 1 returns 0 cleanly
+            g0 = lib.hex_puct_collect_batch_slot(handle, 0, 32, p0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            self.assertEqual(g0, 1)
+            g1_blocked = lib.hex_puct_collect_batch_slot(handle, 1, 32, p1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            self.assertEqual(g1_blocked, 0)
+            lib.hex_puct_apply_batch_slot(
+                handle, 0, g0,
+                logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                values.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+
+            # Now collect BOTH slot 0 and slot 1 simultaneously, then apply slot 0 and slot 1!
+            for _ in range(4):
+                g0 = lib.hex_puct_collect_batch_slot(handle, 0, 32, p0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                g1 = lib.hex_puct_collect_batch_slot(handle, 1, 32, p1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                self.assertGreater(g0, 0)
+                self.assertGreater(g1, 0)
+                lib.hex_puct_apply_batch_slot(
+                    handle, 0, g0,
+                    logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    values.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                lib.hex_puct_apply_batch_slot(
+                    handle, 1, g1,
+                    logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    values.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+
+            # Collect both slots and explicitly abort both cleanly
+            g0 = lib.hex_puct_collect_batch_slot(handle, 0, 16, p0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            g1 = lib.hex_puct_collect_batch_slot(handle, 1, 16, p1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            self.assertGreater(g0, 0)
+            self.assertGreater(g1, 0)
+            lib.hex_puct_abort_pending(handle)
+
+            out_v = (ctypes.c_uint32 * TOTAL)()
+            out_w = (ctypes.c_float * TOTAL)()
+            out_p = (ctypes.c_uint8 * TOTAL)()
+            out_pv = (ctypes.c_int32 * 16)()
+            out_m = (ctypes.c_int32 * 10)()
+            out_q = ctypes.c_float(0.5)
+            lib.hex_puct_get_result(handle, out_v, out_w, out_p, out_pv, out_m, ctypes.byref(out_q))
+            self.assertGreater(int(out_m[0]), 100)
+        finally:
+            lib.hex_puct_destroy(handle)
+
 
 class OpeningBookTest(unittest.TestCase):
     def test_center_and_180_symmetry(self):
@@ -306,6 +381,11 @@ class OpeningBookTest(unittest.TestCase):
         self.assertIsNotNone(mv3_a)
         self.assertTrue(b_a.is_empty(*mv3_a))
         self.assertEqual(mv3_a, (10 - mv3_b[0], 10 - mv3_b[1]))
+
+        # Player-parity guard: must return None if player does not match move history parity
+        self.assertIsNone(lookup_opening_move(b0, BLUE))
+        self.assertIsNone(lookup_opening_move(b1, RED))
+        self.assertIsNone(lookup_opening_move(b_a, RED))
 
     def test_swap_first_move_boundaries(self):
         self.assertTrue(should_swap_first_move(5, 5))
@@ -357,11 +437,12 @@ class ModelV7AndGPUPuctTest(unittest.TestCase):
         ai = GPUPuctAI(
             time_limit=0.18,
             seed=20261219,
-            config=PuctSearchConfig(batch_size=32),
+            config=PuctSearchConfig(batch_size=64),
             use_opening_book=False,
         )
         try:
             self.assertTrue(ai.using_gpu_puct)
+            self.assertTrue(ai._bundle["graph_runner"].enabled)
             b = HexBoard()
             b.place(5, 5, RED)
             b.place(6, 3, BLUE)
@@ -372,8 +453,59 @@ class ModelV7AndGPUPuctTest(unittest.TestCase):
             self.assertEqual(ai.last_ownership.shape, (ROWS, COLS))
             self.assertIsNotNone(ai.last_explanation)
             self.assertIn("pv_text", ai.last_explanation.metadata)
+            self.assertGreater(ai.last_explanation.metadata["nps"], 1000)
         finally:
             ai.close()
+
+        # Verify opening-book early-exit also refreshes last_ownership and root_win_rate
+        ai_book = GPUPuctAI(
+            time_limit=0.18,
+            seed=20261219,
+            config=PuctSearchConfig(batch_size=64),
+            use_opening_book=True,
+        )
+        try:
+            b1 = HexBoard()
+            b1.place(5, 5, RED)
+            mv_b, rsn_b = ai_book.choose_move(b1, BLUE)
+            self.assertEqual(rsn_b, "开局库精选")
+            self.assertTrue(b1.is_empty(*mv_b))
+            self.assertIsNotNone(ai_book.last_ownership)
+            self.assertEqual(ai_book.last_ownership.shape, (ROWS, COLS))
+            self.assertIn("root_win_rate", ai_book.last_explanation.metadata)
+        finally:
+            ai_book.close()
+
+    def test_model_v7_and_v6_fuse_eval_and_forward_search_exact(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch unavailable")
+        from ai.model_v6 import HexNetV6
+        from ai.model_v7 import HexNetV7
+
+        torch.manual_seed(11)
+        for cls, planes, ch, blk in ((HexNetV6, 12, 32, 3), (HexNetV7, 16, 32, 2)):
+            m_ref = cls(channels=ch, num_blocks=blk, in_planes=planes)
+            m_ref.train()
+            x_warm = torch.randn(4, planes, ROWS, COLS)
+            m_ref(x_warm)
+            m_ref.eval()
+
+            m_fus = cls(channels=ch, num_blocks=blk, in_planes=planes)
+            m_fus.load_state_dict(m_ref.state_dict())
+            m_fus.fuse_eval_layers()
+
+            x = torch.randn(3, planes, ROWS, COLS)
+            with torch.no_grad():
+                o_ref = m_ref(x)
+                o_fus = m_fus(x)
+                ps, vs = m_fus.forward_search(x)
+            self.assertLess(float((o_ref[0] - o_fus[0]).abs().max()), 1e-4)
+            self.assertLess(float((o_ref[1] - o_fus[1]).abs().max()), 1e-4)
+            self.assertLess(float((o_ref[2] - o_fus[2]).abs().max()), 1e-4)
+            self.assertLess(float((o_fus[0] - ps).abs().max()), 1e-6)
+            self.assertLess(float((o_fus[1] - vs).abs().max()), 1e-6)
 
 
 class HeatmapAndArenaHelpersTest(unittest.TestCase):
@@ -410,6 +542,37 @@ class HeatmapAndArenaHelpersTest(unittest.TestCase):
         self.assertGreater(lo, 50.0)
         self.assertLess(hi, 95.0)
         self.assertAlmostEqual(_elo_diff(0.75), 190.8, places=1)
+
+        # Verify _has_bridge_connection detects 2-row edge bridge & stone-to-stone bridge accurately
+        bb = HexBoard()
+        # RED chain from row 1 (bridge to top via (5,0)+(6,0)) down to row 9 (bridge to bottom via (5,10)+(4,10))
+        for r in range(1, 10):
+            bb.place(5, r, RED)
+        self.assertFalse(bb.has_won(RED))
+        self.assertTrue(_has_bridge_connection(bb, RED))
+        self.assertFalse(_has_bridge_connection(bb, BLUE))
+        # Block one carrier of the top 2-row bridge -> no longer a guaranteed bridge connection
+        bb.place(5, 0, BLUE)
+        self.assertFalse(_has_bridge_connection(bb, RED))
+
+        # Verify _model_cache_key changes when file mtime/size changes
+        import tempfile
+        from pathlib import Path
+        from ai.gpu_puct_ai import _model_cache_key
+        from tools.package_release import collect_release_files
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dummy.pt"
+            p.write_bytes(b"v1")
+            k1 = _model_cache_key(p)
+            p.write_bytes(b"v2-longer")
+            k2 = _model_cache_key(p)
+            self.assertNotEqual(k1, k2)
+
+        # Verify demo & archive release profiles include models/hex_model_v7.pt.sha256
+        for prof in ("demo", "archive"):
+            files = collect_release_files(prof)
+            self.assertIn("models/hex_model_v7.pt.sha256", files)
 
     def test_gtp_undo_and_allow_swap_and_csv_value(self):
         import csv

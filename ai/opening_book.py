@@ -7,39 +7,43 @@ Exact 180-degree symmetry ``(q, r) <-> (10 - q, 10 - r)`` is applied automatical
 """
 from hex_board import BLUE, COLS, EMPTY, RED, ROWS
 
-# Canonical strong 11x11 opening lines verified by HexNetV7 Gen 2 (RTX 5060 GPU-PUCT,
-# 15k-24k neural leaves per position; see evaluation/benchmark_results/opening_book_v7_gen2_analysis.json).
+# Canonical strong 11x11 opening lines jointly cross-verified by HexNetV7 Gen 5
+# (RTX 5060 CUDA Graph GPU-PUCT, ~13k-14k leaves/pos) and official KataHex 2024
+# (hex27x3-b18c384n2 OpenCL); see evaluation/benchmark_results/opening_book_v7_gen5_katahex_analysis.json.
 # Keys: tuple of (q, r, color) move history in one canonical orientation; exact 180-degree
 # mirrors are resolved automatically by _flip180_history() so every line is strictly symmetric.
 _OPENING_BOOK = {
     # Ply 0: RED opens center 6F = (5, 5)
     (): (5, 5),
 
-    # Ply 1: BLUE verified counters to RED openings
-    ((5, 5, RED),): (6, 3),  # 4G (classic acute-angle defense, wr=28.5%)
-    ((5, 4, RED),): (6, 7),  # after 5F -> 8G (wr=32.5%)
-    ((4, 5, RED),): (3, 2),  # after 6E -> 3D (wr=28.4%)
-    ((6, 4, RED),): (3, 2),  # after 5G -> 3D (wr=33.4%)
-    ((5, 3, RED),): (3, 2),  # after 4F -> 3D (wr=35.8%)
+    # Ply 1: BLUE verified counters (KataHex 2024 acute-angle 8D / Gen 5 deep replies)
+    ((5, 5, RED),): (3, 7),  # 8D (KataHex 2024 mainline counter to 6F; 180-deg mirror 4H)
+    ((5, 4, RED),): (6, 3),  # after 5F -> 4G (Gen 5 #1, 4190v)
+    ((4, 5, RED),): (4, 6),  # after 6E -> 7E (Gen 5 #1, 4303v)
+    ((6, 4, RED),): (5, 6),  # after 5G -> 7F (Gen 5 #1, 7593v)
+    ((5, 3, RED),): (5, 4),  # after 4F -> 5F (Gen 5 #1, 4390v)
 
     # Ply 2: RED verified continuations after 6F -> BLUE reply (180-deg mirrors auto-handled)
-    ((5, 5, RED), (6, 3, BLUE)): (7, 4),  # 4G -> 5H (78.0%)
-    ((5, 5, RED), (6, 4, BLUE)): (3, 6),  # 5G -> 7D (75.9%)
-    ((5, 5, RED), (5, 4, BLUE)): (6, 4),  # 5F -> 5G (73.6%)
-    ((5, 5, RED), (4, 5, BLUE)): (6, 3),  # 6E -> 4G (82.7%)
-    ((5, 5, RED), (7, 3, BLUE)): (6, 3),  # 4H -> 4G (80.8%)
-    ((5, 5, RED), (7, 4, BLUE)): (6, 3),  # 5H -> 4G (83.2%)
-    ((5, 5, RED), (7, 2, BLUE)): (9, 1),  # 3H -> 2J (77.1%)
-    ((5, 5, RED), (8, 2, BLUE)): (6, 2),  # 3I -> 3G (78.3%)
-    ((5, 5, RED), (5, 3, BLUE)): (9, 1),  # 4F -> 2J (77.2%)
-    ((5, 5, RED), (4, 4, BLUE)): (3, 4),  # 5E -> 5D (75.6%)
+    ((5, 5, RED), (3, 7, BLUE)): (4, 7),  # 8D -> 8E (100% Gen 5 + KataHex agreement, 9679v, 81%)
+    ((5, 5, RED), (6, 3, BLUE)): (4, 4),  # 4G -> 5E (Gen 5 #1, 7852v, 84%)
+    ((5, 5, RED), (6, 4, BLUE)): (5, 4),  # 5G -> 5F (Gen 5 #1, 4964v, 78%)
+    ((5, 5, RED), (5, 4, BLUE)): (6, 4),  # 5F -> 5G (100% Gen 5 + KataHex agreement, 9773v, 81%)
+    ((5, 5, RED), (4, 5, BLUE)): (4, 6),  # 6E -> 7E (Gen 5 #1, 3122v, 81%)
+    ((5, 5, RED), (7, 3, BLUE)): (6, 3),  # 4H -> 4G (Gen 5 #1, 10753v, 80%)
+    ((5, 5, RED), (7, 4, BLUE)): (6, 6),  # 5H -> 7G (100% Gen 5 + KataHex agreement, 86%)
+    ((5, 5, RED), (7, 2, BLUE)): (3, 5),  # 3H -> 6D (Gen 5 #1, 3368v, 79%)
+    ((5, 5, RED), (8, 2, BLUE)): (3, 4),  # 3I -> 5D (Gen 5 #1, 5464v, 81%)
+    ((5, 5, RED), (5, 3, BLUE)): (8, 2),  # 4F -> 3I (Gen 5 #1, 10192v, 83%)
+    ((5, 5, RED), (4, 4, BLUE)): (8, 2),  # 5E -> 3I (Gen 5 #1, 4140v, 79%)
+    ((5, 5, RED), (6, 2, BLUE)): (8, 2),  # 3G -> 3I (Gen 5 #1, 6944v, 79%)
 
-    # Ply 3: BLUE verified mainline defenses after 6F -> 4G -> RED top-5 continuations
-    ((5, 5, RED), (6, 3, BLUE), (7, 4, RED)): (8, 2),  # 5H -> 3I
-    ((5, 5, RED), (6, 3, BLUE), (4, 4, RED)): (5, 2),  # 5E -> 3F
-    ((5, 5, RED), (6, 3, BLUE), (8, 3, RED)): (4, 4),  # 4I -> 5E
-    ((5, 5, RED), (6, 3, BLUE), (3, 4, RED)): (3, 3),  # 5D -> 4D
-    ((5, 5, RED), (6, 3, BLUE), (7, 2, RED)): (9, 1),  # 3H -> 2J
+    # Ply 3: BLUE verified mainline defenses (Gen 5 + KataHex 2024 cross-verified)
+    ((5, 5, RED), (3, 7, BLUE), (4, 7, RED)): (7, 3),  # 6F 8D 8E -> 4H (KataHex mainline)
+    ((5, 5, RED), (6, 3, BLUE), (7, 4, RED)): (8, 2),  # 6F 4G 5H -> 3I (100% Gen 5 + KataHex agreement)
+    ((5, 5, RED), (6, 3, BLUE), (4, 4, RED)): (6, 7),  # 6F 4G 5E -> 8G (KataHex defense)
+    ((5, 5, RED), (6, 3, BLUE), (8, 3, RED)): (4, 4),  # 6F 4G 4I -> 5E (KataHex defense)
+    ((5, 5, RED), (6, 3, BLUE), (3, 4, RED)): (3, 3),  # 6F 4G 5D -> 4D (Gen 5 #1)
+    ((5, 5, RED), (6, 3, BLUE), (7, 2, RED)): (7, 3),  # 6F 4G 3H -> 4H (Gen 5 #1)
 }
 
 # Swap (Pie rule) 11x11 first-move valuation table:
@@ -69,6 +73,9 @@ def lookup_opening_move(board, player):
     """Return a verified opening book move ``(q, r)`` or ``None``."""
     hist = tuple(board.history)
     if len(hist) > 3:
+        return None
+    expected_player = RED if (len(hist) % 2 == 0) else BLUE
+    if player != expected_player:
         return None
     mv = _OPENING_BOOK.get(hist)
     if mv is not None and board.is_empty(*mv):

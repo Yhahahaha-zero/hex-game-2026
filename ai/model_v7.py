@@ -11,7 +11,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from hex_board import COLS, ROWS
-from ai.model_v6 import HexConv2d
+from ai.model_v6 import HexConv2d, _fuse_conv_bn_inplace, _fuse_linear_bn_inplace
 
 MODEL_NAME_V7 = "HexNetV7"
 MODEL_VERSION_V7 = "7.0.0"
@@ -42,7 +42,10 @@ class GPoolSEResBlock(nn.Module):
             g_mean = h.mean(dim=(2, 3))
             g_max = h.amax(dim=(2, 3))
             g = self.gp_fc1(torch.cat([g_mean, g_max], dim=1)).unsqueeze(-1).unsqueeze(-1)
-            h = h + self.gp_bn(g.expand_as(h))
+            if self.training:
+                h = h + self.gp_bn(g.expand_as(h))
+            else:
+                h = h + self.gp_bn(g)
             se = torch.sigmoid(self.se_fc2(F.relu(self.se_fc1(g_mean), inplace=True))).unsqueeze(-1).unsqueeze(-1)
             h = h * se
         h = self.conv2(F.relu(self.bn2(h), inplace=True))
@@ -104,6 +107,42 @@ class HexNetV7(nn.Module):
         value = torch.tanh(self.value_out(v)).squeeze(1)
         moves_left = F.softplus(self.moves_left_out(v)).squeeze(1)
         return policy_logits, value, ownership_logits, opp_policy_logits, moves_left
+
+    def forward_search(self, x):
+        """Fast inference forward skipping aux ownership/opp-policy/moves-left heads."""
+        h = F.relu(self.stem_bn(self.stem_conv(x)), inplace=True)
+        h = F.relu(self.trunk_bn(self.trunk(h)), inplace=True)
+
+        pt = self.policy_trunk(h)
+        policy_logits = F.conv2d(pt, self.policy_out.weight[:1], self.policy_out.bias[:1]).flatten(1)
+
+        g_mean = h.mean(dim=(2, 3))
+        g_max = h.amax(dim=(2, 3))
+        v = F.relu(self.value_fc1(torch.cat([g_mean, g_max], dim=1)), inplace=True)
+        value = torch.tanh(self.value_out(v)).squeeze(1)
+        return policy_logits, value
+
+    def fuse_eval_layers(self):
+        """In-place eval-only fusion: HexConv2d masks + post-conv/linear BatchNorms."""
+        self.eval()
+        for mod in self.modules():
+            fuser = getattr(mod, "fuse_hex_mask_for_eval", None)
+            if callable(fuser):
+                fuser()
+        with torch.no_grad():
+            if isinstance(self.stem_bn, nn.BatchNorm2d):
+                _fuse_conv_bn_inplace(self.stem_conv, self.stem_bn)
+                self.stem_bn = nn.Identity()
+            if isinstance(self.policy_trunk[1], nn.BatchNorm2d):
+                _fuse_conv_bn_inplace(self.policy_trunk[0], self.policy_trunk[1])
+                self.policy_trunk[1] = nn.Identity()
+            if isinstance(self.ownership_head[1], nn.BatchNorm2d):
+                _fuse_conv_bn_inplace(self.ownership_head[0], self.ownership_head[1])
+                self.ownership_head[1] = nn.Identity()
+            for blk in self.trunk:
+                if getattr(blk, "use_gpool", False) and isinstance(blk.gp_bn, nn.BatchNorm2d):
+                    _fuse_linear_bn_inplace(blk.gp_fc1, blk.gp_bn)
+                    blk.gp_bn = nn.Identity()
 
 
 def model_metadata_v7(channels=128, num_blocks=10):

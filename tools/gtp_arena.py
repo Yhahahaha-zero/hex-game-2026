@@ -19,8 +19,78 @@ WORKSPACE_ROOT = PROJECT_DIR.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from hex_board import BLUE, RED, HexBoard, cell_name  # noqa: E402
+from hex_board import BLUE, COLS, EMPTY, RED, ROWS, HexBoard, cell_name  # noqa: E402
 from tools.gtp_engine import gtp_to_qr, qr_to_gtp  # noqa: E402
+
+
+def _has_bridge_connection(board, color):
+    """Exact disjoint-carrier bridge-chain connection check matching KataHex includeJumpConnection."""
+    # Canonical orientation: self=1 connects top (r=0) to bottom (r=ROWS-1), opp=2 blocks
+    buf = [0] * (ROWS * COLS)
+    if color == RED:
+        for r in range(ROWS):
+            for c in range(COLS):
+                v = board.grid[r][c]
+                buf[r * COLS + c] = 1 if v == RED else (2 if v == BLUE else 0)
+    else:
+        for r in range(ROWS):
+            for c in range(COLS):
+                v = board.grid[c][r]
+                buf[r * COLS + c] = 1 if v == BLUE else (2 if v == RED else 0)
+
+    # Mark bottom-edge and bottom 2nd-row bridge targets as 4
+    for c in range(COLS):
+        if buf[(ROWS - 1) * COLS + c] == 1:
+            buf[(ROWS - 1) * COLS + c] = 4
+    for c in range(1, COLS):
+        if (buf[(ROWS - 2) * COLS + c] == 1
+                and buf[(ROWS - 1) * COLS + c] == 0
+                and buf[(ROWS - 1) * COLS + c - 1] == 0):
+            buf[(ROWS - 2) * COLS + c] = 4
+
+    dxs = (0, 1, 1, 0, -1, -1, 0)
+    dys = (-1, -1, 0, 1, 1, 0, -1)
+    dxs2 = (1, 2, 1, -1, -2, -1)
+    dys2 = (-2, -1, 1, 2, 1, -1)
+
+    def _get(x, y):
+        if x < 0 or x >= COLS or y < 0 or y >= ROWS:
+            return 2
+        return buf[y * COLS + x]
+
+    def _dfs(x0, y0):
+        buf[y0 * COLS + x0] = 3
+        for d in range(6):
+            nx, ny = x0 + dxs[d], y0 + dys[d]
+            val = _get(nx, ny)
+            if val == 4:
+                return True
+            if val == 1 and _dfs(nx, ny):
+                return True
+        for d in range(6):
+            nx, ny = x0 + dxs2[d], y0 + dys2[d]
+            val = _get(nx, ny)
+            if val in (1, 4):
+                c1x, c1y = x0 + dxs[d], y0 + dys[d]
+                c2x, c2y = x0 + dxs[d + 1], y0 + dys[d + 1]
+                if _get(c1x, c1y) == 0 and _get(c2x, c2y) == 0:
+                    if val == 4:
+                        return True
+                    buf[c1y * COLS + c1x] = 2
+                    buf[c2y * COLS + c2x] = 2
+                    if _dfs(nx, ny):
+                        return True
+                    buf[c1y * COLS + c1x] = 0
+                    buf[c2y * COLS + c2x] = 0
+        return False
+
+    for c in range(COLS):
+        if buf[c] == 1 and _dfs(c, 0):
+            return True
+    for c in range(COLS - 1):
+        if buf[COLS + c] == 1 and buf[c] == 0 and buf[c + 1] == 0 and _dfs(c, 1):
+            return True
+    return False
 
 
 def _wilson_ci(wins, n):
@@ -55,6 +125,19 @@ DEFAULT_OPENINGS_GTP = (
     ("g6", "f6"),
     ("f5", "f6"),
     ("f7", "f6"),
+    ("e7", "f6"),
+    ("g5", "f6"),
+    ("f6", "h4"),
+    ("f6", "d7"),
+    ("f6", "g6"),
+    ("f6", "e5"),
+    ("e6", "g5"),
+    ("g6", "e7"),
+    ("f5", "e7"),
+    ("f7", "g5"),
+    ("e7", "g5"),
+    ("g5", "e7"),
+    ("d7", "h5"),
 )
 
 
@@ -165,6 +248,22 @@ def run_gtp_match(cmd_a, cmd_b, *, name_a="EngineA", name_b="EngineB",
                     if not ok or reply.lower() == "resign":
                         winner = BLUE if cur == RED else RED
                         forfeit_reason = f"{active.label}: {reply}"
+                        break
+                    if reply.lower() == "pass":
+                        opp = BLUE if cur == RED else RED
+                        if _has_bridge_connection(board, cur):
+                            winner = cur
+                            forfeit_reason = f"{active.label}: bridge-vc-win"
+                        elif _has_bridge_connection(board, opp):
+                            winner = opp
+                            forfeit_reason = f"{active.label}: pass-concede"
+                        else:
+                            if active is eng_a:
+                                illegal_a += 1
+                            else:
+                                illegal_b += 1
+                            winner = opp
+                            forfeit_reason = f"{active.label} illegal: pass"
                         break
                     coord = gtp_to_qr(reply)
                     if coord is None or not board.is_empty(*coord):

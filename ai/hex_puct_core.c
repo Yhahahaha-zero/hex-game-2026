@@ -42,6 +42,7 @@
 #define PUCT_TT_MASK (PUCT_TT_SIZE - 1u)
 #define PUCT_MAX_BATCH 128
 #define PUCT_MAX_COLLISIONS 256
+#define PUCT_NUM_SLOTS 2
 
 /* ----------------------------- Timing & PRNG ----------------------------- */
 
@@ -248,6 +249,7 @@ static inline int is_dead_cell_c(const uint8_t board[HEX_TOTAL], int idx) {
     return 0;
 }
 
+#define HEX_PUCT_HAS_NB_TABLES 1
 #include "hex_encode_c.h"
 #include "hex_vc.h"
 
@@ -353,11 +355,11 @@ typedef struct {
     uint8_t root_prune_mask[HEX_TOTAL];
     PuctParams params;
 
-    /* Pending GPU batch */
-    PendingLeaf pending[PUCT_MAX_BATCH];
-    int32_t pending_cnt;
-    CollisionPath collisions[PUCT_MAX_COLLISIONS];
-    int32_t collision_cnt;
+    /* Dual-slot pending GPU batches (supports double-buffered async CPU/GPU pipeline) */
+    PendingLeaf pending[PUCT_NUM_SLOTS][PUCT_MAX_BATCH];
+    int32_t pending_cnt[PUCT_NUM_SLOTS];
+    CollisionPath collisions[PUCT_NUM_SLOTS][PUCT_MAX_COLLISIONS];
+    int32_t collision_cnt[PUCT_NUM_SLOTS];
 } HexPuctEngine;
 
 /* ----------------------------- Hash & TT Helpers ------------------------- */
@@ -454,8 +456,10 @@ HEX_API void hex_puct_reset(HexPuctEngine *e) {
     e->edge_used = 0;
     e->tt_hits = 0;
     e->root_id = -1;
-    e->pending_cnt = 0;
-    e->collision_cnt = 0;
+    for (int s = 0; s < PUCT_NUM_SLOTS; s++) {
+        e->pending_cnt[s] = 0;
+        e->collision_cnt[s] = 0;
+    }
     memset(e->tt, -1, (size_t)PUCT_TT_SIZE * sizeof(int32_t));
 }
 
@@ -468,6 +472,7 @@ HEX_API void hex_encode_batch_c(const uint8_t *boards_flat,
                                 int32_t n_planes,
                                 float *out_planes) {
     if (!boards_flat || !players || !out_planes || count <= 0) return;
+    init_puct_tables();
     int planes = (n_planes >= 16) ? 16 : 12;
     for (int i = 0; i < count; i++) {
         int li = last_idxs ? (int)last_idxs[i] : -1;
@@ -560,21 +565,35 @@ static void revert_vloss(HexPuctEngine *e, const int32_t *path_nodes,
     }
 }
 
-static void abort_pending_batch(HexPuctEngine *e) {
-    for (int i = 0; i < e->pending_cnt; i++) {
-        PendingLeaf *pl = &e->pending[i];
+static void abort_pending_slot(HexPuctEngine *e, int slot) {
+    if (slot < 0 || slot >= PUCT_NUM_SLOTS) return;
+    for (int i = 0; i < e->pending_cnt[slot]; i++) {
+        PendingLeaf *pl = &e->pending[slot][i];
         if (pl->node_id >= 0 && pl->node_id < e->node_used &&
             e->nodes[pl->node_id].state == NODE_PENDING) {
             e->nodes[pl->node_id].state = NODE_UNEXPANDED;
         }
         revert_vloss(e, pl->path_nodes, pl->path_edges, pl->path_len);
     }
-    for (int i = 0; i < e->collision_cnt; i++) {
-        CollisionPath *cp = &e->collisions[i];
+    for (int i = 0; i < e->collision_cnt[slot]; i++) {
+        CollisionPath *cp = &e->collisions[slot][i];
         revert_vloss(e, cp->path_nodes, cp->path_edges, cp->path_len);
     }
-    e->pending_cnt = 0;
-    e->collision_cnt = 0;
+    e->pending_cnt[slot] = 0;
+    e->collision_cnt[slot] = 0;
+}
+
+static void abort_pending_batch(HexPuctEngine *e) {
+    for (int s = 0; s < PUCT_NUM_SLOTS; s++) {
+        if (e->pending_cnt[s] > 0 || e->collision_cnt[s] > 0) {
+            abort_pending_slot(e, s);
+        }
+    }
+}
+
+HEX_API void hex_puct_abort_pending(HexPuctEngine *e) {
+    if (!e) return;
+    abort_pending_batch(e);
 }
 
 /*
@@ -695,14 +714,14 @@ HEX_API int hex_puct_begin_search(
 ) {
     if (!e || !board_in || !params) return -1;
     init_puct_tables();
-    if (e->pending_cnt > 0 || e->collision_cnt > 0) {
-        abort_pending_batch(e);
-    }
+    abort_pending_batch(e);
     e->params = *params;
     e->root_player = player_to_move;
     e->base_last_idx = last_idx;
-    e->pending_cnt = 0;
-    e->collision_cnt = 0;
+    for (int s = 0; s < PUCT_NUM_SLOTS; s++) {
+        e->pending_cnt[s] = 0;
+        e->collision_cnt[s] = 0;
+    }
     e->new_evals = 0;
     e->terminal_hits = 0;
     e->vc_flags = 0;
@@ -891,17 +910,21 @@ static int select_puct_edge(const HexPuctEngine *e, int32_t node_id, int is_root
     return (best_i >= 0) ? best_i : fallback_i;
 }
 
-HEX_API int hex_puct_collect_batch(
+HEX_API int hex_puct_collect_batch_slot(
     HexPuctEngine *e,
+    int32_t slot,
     int32_t max_batch,
     float *out_planes
 ) {
     if (!e || e->root_id < 0 || !out_planes || max_batch <= 0) return 0;
+    if (slot < 0 || slot >= PUCT_NUM_SLOTS) return 0;
     if (max_batch > PUCT_MAX_BATCH) max_batch = PUCT_MAX_BATCH;
     if (e->nodes[e->root_id].proven_winner == e->root_player) return 0;
-
-    e->pending_cnt = 0;
-    e->collision_cnt = 0;
+    if (e->pending_cnt[slot] > 0 || e->collision_cnt[slot] > 0) {
+        abort_pending_slot(e, slot);
+    }
+    /* If root itself is still pending in the other slot, cannot expand children yet */
+    if (e->nodes[e->root_id].state == NODE_PENDING) return 0;
 
     int n_planes = (e->params.n_planes >= 16) ? 16 : 12;
     int max_attempts = max_batch * 3;
@@ -909,7 +932,7 @@ HEX_API int hex_puct_collect_batch(
     uint16_t red_row[HEX_N];
     uint16_t blue_col[HEX_N];
 
-    for (int attempt = 0; attempt < max_attempts && e->pending_cnt < max_batch; attempt++) {
+    for (int attempt = 0; attempt < max_attempts && e->pending_cnt[slot] < max_batch; attempt++) {
         if (e->node_used >= e->node_cap - 16 || e->edge_used >= e->edge_cap - 256) break;
         if (e->nodes[e->root_id].proven_winner == e->root_player) break;
 
@@ -941,9 +964,9 @@ HEX_API int hex_puct_collect_batch(
             }
 
             if (cur->state == NODE_UNEXPANDED) {
-                /* Optional lightweight H-Search on unexpanded leaf? No, do at root / visits==256 */
                 cur->state = NODE_PENDING;
-                PendingLeaf *pl = &e->pending[e->pending_cnt];
+                int pidx = e->pending_cnt[slot];
+                PendingLeaf *pl = &e->pending[slot][pidx];
                 pl->node_id = cur_id;
                 pl->path_len = path_len;
                 memcpy(pl->path_nodes, path_nodes, (size_t)path_len * sizeof(int32_t));
@@ -957,16 +980,16 @@ HEX_API int hex_puct_collect_batch(
 
                 hex_encode_canonical_c(
                     board, cur->to_move, last_idx, n_planes,
-                    out_planes + (size_t)e->pending_cnt * (size_t)n_planes * HEX_TOTAL
+                    out_planes + (size_t)pidx * (size_t)n_planes * HEX_TOTAL
                 );
-                e->pending_cnt++;
+                e->pending_cnt[slot]++;
                 break;
             }
 
             if (cur->state == NODE_PENDING) {
-                /* Collision with an earlier leaf in the same batch: keep soft vloss until apply */
-                if (e->collision_cnt < PUCT_MAX_COLLISIONS) {
-                    CollisionPath *cp = &e->collisions[e->collision_cnt++];
+                /* Collision with an earlier in-flight leaf (same or other slot): soft vloss */
+                if (e->collision_cnt[slot] < PUCT_MAX_COLLISIONS) {
+                    CollisionPath *cp = &e->collisions[slot][e->collision_cnt[slot]++];
                     cp->path_len = path_len;
                     memcpy(cp->path_nodes, path_nodes, (size_t)path_len * sizeof(int32_t));
                     if (path_len > 1) {
@@ -1004,20 +1027,32 @@ HEX_API int hex_puct_collect_batch(
                     e->terminal_hits++;
                     break;
                 }
+                /* Index-preserving Mustplay pruning: mark non-mustplay edges as proven loss for opp */
                 if (ovc.has_sc_win && cur->n_edges > 1) {
                     PuctEdge *ed = &e->edges[cur->edge_off];
-                    int write = 0;
+                    int keep_cnt = 0;
                     float psum = 0.0f;
                     for (int i = 0; i < (int)cur->n_edges; i++) {
                         if (b121_test(ovc.mustplay, ed[i].move_idx)) {
-                            ed[write++] = ed[i];
+                            keep_cnt++;
                             psum += ed[i].prior;
                         }
                     }
-                    if (write > 0 && write < (int)cur->n_edges) {
-                        cur->n_edges = (uint8_t)write;
-                        if (psum > 1e-8f) {
-                            for (int i = 0; i < write; i++) ed[i].prior /= psum;
+                    if (keep_cnt > 0 && keep_cnt < (int)cur->n_edges) {
+                        for (int i = 0; i < (int)cur->n_edges; i++) {
+                            if (b121_test(ovc.mustplay, ed[i].move_idx)) {
+                                if (psum > 1e-8f) ed[i].prior /= psum;
+                            } else {
+                                ed[i].proven_winner = opp;
+                                ed[i].prior = 0.0f;
+                            }
+                        }
+                        update_solver_upward(e, cur_id);
+                        if (cur->proven_winner != 0) {
+                            float leaf_v = (cur->proven_winner == cur->to_move) ? 1.0f : 0.0f;
+                            backprop_value(e, path_nodes, path_edges, path_len, leaf_v, 1);
+                            e->terminal_hits++;
+                            break;
                         }
                     }
                 }
@@ -1080,23 +1115,32 @@ HEX_API int hex_puct_collect_batch(
             cur_id = cid;
         }
     }
-    return e->pending_cnt;
+    return e->pending_cnt[slot];
+}
+
+HEX_API int hex_puct_collect_batch(
+    HexPuctEngine *e,
+    int32_t max_batch,
+    float *out_planes
+) {
+    return hex_puct_collect_batch_slot(e, 0, max_batch, out_planes);
 }
 
 /* ----------------------------- Batch Apply API --------------------------- */
 
-HEX_API int hex_puct_apply_batch(
+HEX_API int hex_puct_apply_batch_slot(
     HexPuctEngine *e,
+    int32_t slot,
     int32_t batch_count,
     const float *policy_logits_flat, /* [batch_count, 121] canonical frame */
     const float *values_flat         /* [batch_count] in [-1, +1] from leaf to_move view */
 ) {
-    if (!e) return -1;
-    int cnt = (batch_count < e->pending_cnt) ? batch_count : e->pending_cnt;
+    if (!e || slot < 0 || slot >= PUCT_NUM_SLOTS) return -1;
+    int cnt = (batch_count < e->pending_cnt[slot]) ? batch_count : e->pending_cnt[slot];
     float inv_temp = (e->params.policy_temp > 0.05f) ? (1.0f / e->params.policy_temp) : 1.0f;
 
     for (int k = 0; k < cnt; k++) {
-        PendingLeaf *pl = &e->pending[k];
+        PendingLeaf *pl = &e->pending[slot][k];
         PuctNode *n = &e->nodes[pl->node_id];
         const float *logits = policy_logits_flat + (size_t)k * HEX_TOTAL;
         float val01 = 0.5f * (1.0f + values_flat[k]);
@@ -1171,14 +1215,23 @@ HEX_API int hex_puct_apply_batch(
         e->new_evals++;
     }
 
-    /* Revert virtual losses for any in-batch collisions */
-    for (int i = 0; i < e->collision_cnt; i++) {
-        CollisionPath *cp = &e->collisions[i];
+    /* Revert virtual losses for any in-batch collisions in this slot */
+    for (int i = 0; i < e->collision_cnt[slot]; i++) {
+        CollisionPath *cp = &e->collisions[slot][i];
         revert_vloss(e, cp->path_nodes, cp->path_edges, cp->path_len);
     }
-    e->pending_cnt = 0;
-    e->collision_cnt = 0;
+    e->pending_cnt[slot] = 0;
+    e->collision_cnt[slot] = 0;
     return 0;
+}
+
+HEX_API int hex_puct_apply_batch(
+    HexPuctEngine *e,
+    int32_t batch_count,
+    const float *policy_logits_flat,
+    const float *values_flat
+) {
+    return hex_puct_apply_batch_slot(e, 0, batch_count, policy_logits_flat, values_flat);
 }
 
 /* ----------------------------- Result Export API ------------------------- */

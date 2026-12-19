@@ -10,9 +10,9 @@
   "memory_db": null,
   "neural_model_file": "hex_model_v5.pt",
   "neural_model_sha256": "2510a5ea274eb4dd5ef4308048a7d5dff8bd4df6069db9c66755cd2ce97997f9",
-  "benchmark_file": "evaluation/benchmark_results/hexnet_v7_vs_v6_gpu_gate.json",
+  "benchmark_file": "evaluation/benchmark_results/hexnet_v7_gen5_vs_gen4_gpu_gate.json",
   "tournament_games": 40,
   "tournament_final_games": 200,
   "freeze_commit": null,
-  "notes": "World-class no-clock competition profile for Intel Core Ultra 9 275HX + RTX 5060 (BF16 NHWC Batched DAG-PUCT + HexNetV7 10x128 + 3-way OR H-Search + 60s Pondering + Opening Book). Automatically falls back to 12t Shared-Tree C11 if CUDA is unavailable."
+  "notes": "World-class no-clock competition profile for Intel Core Ultra 9 275HX + RTX 5060 (BF16 CUDA Graph + Dual-Slot Async DAG-PUCT ~24.6k nps + HexNetV7 Gen 5 [7,200 pure RL games] + 3-way OR H-Search + 60s Pondering + Gen 5/KataHex Cross-Verified Opening Book; 50-game KataHex 2024 OpenCL calibration: 14/50, 56% RED). Automatically falls back to 12t Shared-Tree C11 if CUDA is unavailable."
 }

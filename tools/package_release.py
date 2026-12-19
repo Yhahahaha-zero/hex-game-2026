@@ -22,7 +22,7 @@ from ai.neural_ai import load_selected_model
 
 DEFAULT_OUTPUT_DIR = WORKSPACE_ROOT / "dist"
 VALID_PROFILES = ("dev", "demo", "archive")
-EXCLUDED_DIRS = {".git", "__pycache__", ".venv", "venv", "tmp", "dist", "artifacts"}
+EXCLUDED_DIRS = {".git", "__pycache__", ".venv", "venv", "tmp", "dist", "artifacts", ".uv-cache"}
 
 
 def _is_excluded(path):
@@ -73,6 +73,7 @@ def _selected_assets(workspace_root):
         models_root / "hex_model_v6.onnx.data",
         models_root / "hex_model_v6.pt",
         models_root / "hex_model_v7.pt",
+        models_root / "hex_model_v7.pt.sha256",
         models_root / "hex_model_v7.onnx",
     ):
         if path.is_file():

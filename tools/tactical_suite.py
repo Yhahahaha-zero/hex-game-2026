@@ -361,7 +361,7 @@ def main(argv=None):
             time_limit=args.time_limit,
             seed=20261219,
             model_path=args.model,
-            config=PuctSearchConfig(batch_size=32, root_vc_ms=20.0),
+            config=PuctSearchConfig(batch_size=64, root_vc_ms=20.0),
             use_opening_book=False,
         )
     else:

@@ -132,6 +132,22 @@ static void enc_zero_one_bfs(const uint8_t canon[HEX_TOTAL], uint8_t color,
     while (head != tail) {
         int u = dq[(head++) & 255];
         uint8_t du = dist[u];
+#ifdef HEX_PUCT_HAS_NB_TABLES
+        int cnt = (int)g_nb_cnt[u];
+        const uint8_t *nbs = g_nb[u];
+        for (int d = 0; d < cnt; d++) {
+            int nb = (int)nbs[d];
+            uint8_t v = canon[nb];
+            if (v != HEX_EMPTY && v != color) continue;
+            uint8_t w = (v == color) ? 0 : 1;
+            uint8_t nd = (uint8_t)(du + w);
+            if (nd < dist[nb]) {
+                dist[nb] = nd;
+                if (w == 0) dq[(--head) & 255] = (uint8_t)nb;
+                else dq[(tail++) & 255] = (uint8_t)nb;
+            }
+        }
+#else
         int ur = u / HEX_N, uc = u % HEX_N;
         for (int d = 0; d < 6; d++) {
             int nr = ur + ENC_RING_DR[d];
@@ -148,6 +164,7 @@ static void enc_zero_one_bfs(const uint8_t canon[HEX_TOTAL], uint8_t color,
                 else dq[(tail++) & 255] = (uint8_t)nb;
             }
         }
+#endif
     }
 }
 

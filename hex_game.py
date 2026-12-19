@@ -620,7 +620,7 @@ class HexGame:
                         ai = GPUPuctAI(
                             time_limit=t_sec,
                             seed=int(base_seed) + seed_offset,
-                            config=PuctSearchConfig(batch_size=48, root_vc_ms=25.0),
+                            config=PuctSearchConfig(batch_size=64, root_vc_ms=25.0),
                             adaptive_time=True,
                             max_time_limit=8.0,
                             use_opening_book=True,

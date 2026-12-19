@@ -134,7 +134,7 @@ def create_competition_ai(engine=None, *, settings=None):
                     ai = GPUPuctAI(
                         time_limit=time_limit_seconds,
                         seed=settings.random_seed,
-                        config=PuctSearchConfig(batch_size=48, root_vc_ms=25.0),
+                        config=PuctSearchConfig(batch_size=64, root_vc_ms=25.0),
                         adaptive_time=True,
                         max_time_limit=max(time_limit_seconds, settings.hard_move_limit_ms / 1000.0),
                         use_opening_book=True,

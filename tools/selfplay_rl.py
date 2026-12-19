@@ -211,9 +211,9 @@ class _RLGameSlot:
         return None
 
 
-def generate_gpu_selfplay(model_path, out_npz, *, n_games=500, n_concurrent=48,
+def generate_gpu_selfplay(model_path, out_npz, *, n_games=500, n_concurrent=64,
                           deep_sims=320, fast_sims=96, leaves_per_slot=8, seed=20269001):
-    """Run concurrent C11 DAG-PUCT games sharing one RTX 5060 BF16 inference batch."""
+    """Run concurrent C11 DAG-PUCT games with CUDA Graph + 2-group async double-buffered GPU pipeline."""
     import torch
 
     t0 = time.perf_counter()
@@ -224,108 +224,178 @@ def generate_gpu_selfplay(model_path, out_npz, *, n_games=500, n_concurrent=48,
     eval_dtype = bundle["eval_dtype"]
     use_nhwc = bundle["use_nhwc"]
     model = bundle["model"]
+    runner = bundle.get("graph_runner")
 
+    n_concurrent = max(2, int(n_concurrent))
     cfg = {"in_planes": in_planes, "deep_sims": deep_sims, "fast_sims": fast_sims}
     slots = [_RLGameSlot(i, lib, random.Random(seed + i * 31), cfg) for i in range(n_concurrent)]
 
-    max_batch = n_concurrent * leaves_per_slot
-    if device.type == "cuda":
-        planes_tensor = torch.zeros((max_batch, in_planes, ROWS, COLS), dtype=torch.float32, pin_memory=True)
-        planes_buf = planes_tensor.numpy()
-    else:
-        planes_tensor = torch.zeros((max_batch, in_planes, ROWS, COLS), dtype=torch.float32)
-        planes_buf = planes_tensor.numpy()
-    # Warm up fixed power-of-2 / max buckets once so cuDNN NEVER stalls on odd dynamic batch sizes!
-    rl_buckets = tuple(sorted({b for b in (64, 128, 256, max_batch) if b <= max_batch}))
-    with torch.inference_mode():
+    # Split concurrent games into 2 balanced groups for zero-gap double-buffered CPU/GPU overlap!
+    use_async = (device.type == "cuda" and runner is not None)
+    half = max(1, n_concurrent // 2) if use_async else n_concurrent
+    groups = [slots[:half], slots[half:]] if use_async else [slots]
+    max_group_batch = max(len(g) for g in groups) * leaves_per_slot
+
+    rl_buckets = tuple(sorted({b for b in (32, 64, 128, 256, 384, max_group_batch) if b <= max_group_batch}))
+    if use_async:
         for bsz in rl_buckets:
-            dm = torch.zeros((bsz, in_planes, ROWS, COLS), dtype=eval_dtype, device=device)
-            if use_nhwc:
-                dm = dm.to(memory_format=torch.channels_last)
-            model(dm)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
+            runner.ensure_bucket(bsz)
+        planes_tensors = [
+            torch.zeros((max_group_batch, in_planes, ROWS, COLS), dtype=torch.float32, pin_memory=True)
+            for _ in range(2)
+        ]
+        pol_tensors = [
+            torch.zeros((max_group_batch, TOTAL), dtype=torch.float32, pin_memory=True)
+            for _ in range(2)
+        ]
+        val_tensors = [
+            torch.zeros((max_group_batch,), dtype=torch.float32, pin_memory=True)
+            for _ in range(2)
+        ]
+        events = [torch.cuda.Event(), torch.cuda.Event()]
+    else:
+        planes_tensors = [torch.zeros((max_group_batch, in_planes, ROWS, COLS), dtype=torch.float32)]
+        pol_tensors = [torch.zeros((max_group_batch, TOTAL), dtype=torch.float32)]
+        val_tensors = [torch.zeros((max_group_batch,), dtype=torch.float32)]
+        events = [None]
+
+    planes_bufs = [t.numpy() for t in planes_tensors]
+    pol_bufs = [t.numpy() for t in pol_tensors]
+    val_bufs = [t.numpy() for t in val_tensors]
 
     all_boards, all_players, all_last, all_pols = [], [], [], []
     all_vals, all_owns, all_deep, all_opp, all_ml = [], [], [], [], []
     games_done = 0
     total_gpu_evals = 0
 
-    try:
-        while games_done < n_games:
-            # 1. Collect leaves across all concurrent games into ONE giant RTX 5060 batch!
-            active_slots = []
-            counts = []
-            offset = 0
-            for s in slots:
-                if s.instant_done or s.evals_done >= s.target_evals:
-                    res = s.finish_move_and_maybe_game()
-                    if res is not None:
-                        games_done += 1
-                        for row in res:
-                            all_boards.append(row[0])
-                            all_players.append(row[1])
-                            all_last.append(row[2])
-                            all_pols.append(row[3])
-                            all_vals.append(row[4])
-                            all_owns.append(row[5])
-                            all_deep.append(row[6])
-                            all_opp.append(row[7])
-                            all_ml.append(row[8])
-                        if games_done % 50 == 0 or games_done == n_games:
-                            dt = time.perf_counter() - t0
-                            print(f"  RL Self-Play: {games_done}/{n_games} games ({len(all_boards)} pos, "
-                                  f"{total_gpu_evals/max(1e-3,dt):.0f} gpu_evals/s, {dt:.1f}s)", flush=True)
-                        if games_done >= n_games:
-                            break
-                    continue
+    def _pick_rl_pad(offset):
+        for bsz in rl_buckets:
+            if offset <= bsz:
+                return bsz
+        return max_group_batch
 
-                want = min(leaves_per_slot, max(1, s.target_evals - s.evals_done))
-                got = lib.hex_puct_collect_batch(
-                    s.handle,
-                    ctypes.c_int32(want),
-                    planes_buf[offset:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                )
-                if got > 0:
-                    active_slots.append(s)
-                    counts.append(got)
-                    offset += got
-                else:
-                    # Tree proved win or exhausted -> finish move immediately
-                    s.evals_done = s.target_evals
-
+    def _collect_group(g_idx):
+        nonlocal games_done
+        active_slots = []
+        counts = []
+        offset = 0
+        pbuf = planes_bufs[g_idx]
+        for s in groups[g_idx]:
             if games_done >= n_games:
                 break
-            if offset == 0:
-                continue
+            if s.instant_done or s.evals_done >= s.target_evals:
+                res = s.finish_move_and_maybe_game()
+                if res is not None:
+                    games_done += 1
+                    for row in res:
+                        all_boards.append(row[0])
+                        all_players.append(row[1])
+                        all_last.append(row[2])
+                        all_pols.append(row[3])
+                        all_vals.append(row[4])
+                        all_owns.append(row[5])
+                        all_deep.append(row[6])
+                        all_opp.append(row[7])
+                        all_ml.append(row[8])
+                    if games_done % 100 == 0 or games_done == n_games:
+                        dt = time.perf_counter() - t0
+                        print(f"  RL Self-Play: {games_done}/{n_games} games ({len(all_boards)} pos, "
+                              f"{total_gpu_evals/max(1e-3,dt):.0f} gpu_evals/s, {dt:.1f}s)", flush=True)
+                    if games_done >= n_games:
+                        break
+                if s.instant_done:
+                    continue
 
-            # 2. Single RTX 5060 BF16 NHWC forward pass padded to static warmed-up bucket!
-            pad_n = max_batch
-            for bsz in rl_buckets:
-                if offset <= bsz:
-                    pad_n = bsz
+            want = min(leaves_per_slot, max(1, s.target_evals - s.evals_done))
+            got = lib.hex_puct_collect_batch(
+                s.handle,
+                ctypes.c_int32(want),
+                pbuf[offset:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+            if got > 0:
+                active_slots.append(s)
+                counts.append(got)
+                offset += got
+            else:
+                s.evals_done = s.target_evals
+        return active_slots, counts, offset
+
+    def _scatter_group(g_idx, active_slots, counts):
+        p_np = pol_bufs[g_idx]
+        v_np = val_bufs[g_idx]
+        pos = 0
+        for s, cnt in zip(active_slots, counts):
+            lib.hex_puct_apply_batch(
+                s.handle,
+                ctypes.c_int32(cnt),
+                p_np[pos:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                v_np[pos:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+            s.evals_done += cnt
+            pos += cnt
+
+    try:
+        if not use_async:
+            forward_fn = getattr(model, "forward_search", None) or model
+            while games_done < n_games:
+                act, cnts, off = _collect_group(0)
+                if games_done >= n_games:
                     break
-            x = planes_tensor[:pad_n].to(device=device, dtype=eval_dtype, non_blocking=True)
-            if use_nhwc:
-                x = x.to(memory_format=torch.channels_last)
-            with torch.inference_mode():
-                out = model(x)
-                pol_np = np.ascontiguousarray(out[0][:offset].float().cpu().numpy(), dtype=np.float32)
-                val_np = np.ascontiguousarray(out[1][:offset].float().cpu().numpy(), dtype=np.float32)
-            total_gpu_evals += offset
-
-            # 3. Scatter GPU results back to each game's C11 DAG-PUCT tree
-            pos = 0
-            for s, cnt in zip(active_slots, counts):
-                lib.hex_puct_apply_batch(
-                    s.handle,
-                    ctypes.c_int32(cnt),
-                    pol_np[pos:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    val_np[pos:].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                if off == 0:
+                    continue
+                pad_n = _pick_rl_pad(off)
+                x = planes_tensors[0][:pad_n].to(device=device, dtype=eval_dtype)
+                if use_nhwc:
+                    x = x.to(memory_format=torch.channels_last)
+                with torch.inference_mode():
+                    out = forward_fn(x)
+                    pol_bufs[0][:off] = out[0][:off].float().cpu().numpy()
+                    val_bufs[0][:off] = out[1][:off].float().cpu().numpy()
+                total_gpu_evals += off
+                _scatter_group(0, act, cnts)
+        else:
+            # Double-buffered 2-group async CUDA Graph pipeline:
+            # While RTX 5060 evaluates Group `cur`, CPU scatters/finishes/encodes Group `1 - cur`!
+            cur_g = 0
+            cur_act, cur_cnts, cur_off = _collect_group(0)
+            if cur_off > 0 and games_done < n_games:
+                runner.launch_async(
+                    planes_tensors[0], cur_off, _pick_rl_pad(cur_off),
+                    pol_tensors[0], val_tensors[0], events[0],
                 )
-                s.evals_done += cnt
-                pos += cnt
+                total_gpu_evals += cur_off
+
+            while games_done < n_games:
+                if cur_off == 0:
+                    cur_g = 1 - cur_g
+                    cur_act, cur_cnts, cur_off = _collect_group(cur_g)
+                    if cur_off > 0 and games_done < n_games:
+                        runner.launch_async(
+                            planes_tensors[cur_g], cur_off, _pick_rl_pad(cur_off),
+                            pol_tensors[cur_g], val_tensors[cur_g], events[cur_g],
+                        )
+                        total_gpu_evals += cur_off
+                    continue
+
+                nxt_g = 1 - cur_g
+                nxt_act, nxt_cnts, nxt_off = _collect_group(nxt_g)
+
+                # Wait for cur_g GPU finish, then IMMEDIATELY launch nxt_g so GPU never idles!
+                events[cur_g].synchronize()
+                if nxt_off > 0 and games_done < n_games:
+                    runner.launch_async(
+                        planes_tensors[nxt_g], nxt_off, _pick_rl_pad(nxt_off),
+                        pol_tensors[nxt_g], val_tensors[nxt_g], events[nxt_g],
+                    )
+                    total_gpu_evals += nxt_off
+
+                # Scatter cur_g on CPU while GPU computes nxt_g!
+                _scatter_group(cur_g, cur_act, cur_cnts)
+
+                cur_g, cur_act, cur_cnts, cur_off = nxt_g, nxt_act, nxt_cnts, nxt_off
     finally:
+        if use_async:
+            torch.cuda.synchronize()
         for s in slots:
             s.close()
 
@@ -449,7 +519,7 @@ def train_v7(data_files, out_pt, summary_json, *, channels=128, num_blocks=10,
         torch.backends.cudnn.benchmark = True
 
     # Keep tensors directly on GPU in BF16/FP32 when VRAM allows (25x faster than Python DataLoader)
-    store_dev = device if (device.type == "cuda" and len(x_tr) <= 450000) else torch.device("cpu")
+    store_dev = device if (device.type == "cuda" and len(x_tr) <= 700000) else torch.device("cpu")
     x_dtype = torch.bfloat16 if (store_dev.type == "cuda" and use_bf16) else torch.float32
     t_x_tr = torch.from_numpy(x_tr).to(device=store_dev, dtype=x_dtype)
     t_p_tr = torch.from_numpy(p_tr).to(device=store_dev, dtype=torch.float32)
@@ -637,12 +707,12 @@ def gate_models(cand_pt, base_pt, *, pairs=10, time_limit=0.50, out_json=None):
     )
     cand_ai = GPUPuctAI(
         time_limit=time_limit, seed=20261219, model_path=cand_pt,
-        config=PuctSearchConfig(batch_size=48, root_vc_ms=15.0),
+        config=PuctSearchConfig(batch_size=64, root_vc_ms=15.0),
         use_opening_book=False,
     )
     base_ai = GPUPuctAI(
         time_limit=time_limit, seed=20261220, model_path=base_pt,
-        config=PuctSearchConfig(batch_size=48, root_vc_ms=15.0),
+        config=PuctSearchConfig(batch_size=64, root_vc_ms=15.0),
         use_opening_book=False,
     )
     wins = red_w = blue_w = 0
@@ -725,7 +795,7 @@ def main(argv=None):
     gp = sub.add_parser("gen")
     gp.add_argument("--model", default=str(DEFAULT_V6_PT))
     gp.add_argument("--games", type=int, default=600)
-    gp.add_argument("--concurrent", type=int, default=48)
+    gp.add_argument("--concurrent", type=int, default=64)
     gp.add_argument("--deep-sims", type=int, default=320)
     gp.add_argument("--fast-sims", type=int, default=96)
     gp.add_argument("--leaves-per-slot", type=int, default=8)
